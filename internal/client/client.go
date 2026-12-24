@@ -19,18 +19,19 @@ import (
 	"nasgate/internal/frp"
 )
 
-// Runner polls the NasGate server for config updates and manages local helper proxies + frpc.
+// Runner polls the NasGate server for tenant config updates and manages local helper proxies + frpc.
 type Runner struct {
-	serverURL      string
-	tunnelToken    string
-	overrideFRP    string
-	dataDir        string
-	httpClient     *http.Client
-	frpc           *frp.ClientManager
-	lastVersion    int64
-	mu             sync.Mutex
-	helperServers  []*http.Server
-	helperListener []net.Listener
+	serverURL         string
+	tunnelToken       string
+	overrideFRP       string
+	dataDir           string
+	httpClient        *http.Client
+	frpc              *frp.ClientManager
+	lastVersion       int64
+	lastQuotaExceeded bool
+	mu                sync.Mutex
+	helperServers     []*http.Server
+	helperListener    []net.Listener
 }
 
 // New creates a new client runner.
@@ -48,9 +49,8 @@ func New(serverURL, tunnelToken, overrideFRP, dataDir string) *Runner {
 // Run blocks until stopCh is closed, polling config every 5 seconds.
 func (r *Runner) Run(stopCh <-chan struct{}) {
 	_ = os.MkdirAll(r.dataDir, 0o700)
-	// Try loading cached config first for fast boot
 	if cfg, err := r.loadCache(); err == nil && cfg.Version > 0 {
-		log.Printf("[client] loaded cached config version=%d", cfg.Version)
+		log.Printf("[client] loaded cached config version=%d tenant=%s", cfg.Version, cfg.TenantID)
 		r.applyConfig(cfg)
 	}
 
@@ -90,10 +90,11 @@ func (r *Runner) syncOnce() {
 		log.Printf("[client] decode config error: %v", err)
 		return
 	}
-	if cfg.Version == r.lastVersion && r.lastVersion > 0 {
+	if cfg.Version == r.lastVersion && cfg.QuotaExceeded == r.lastQuotaExceeded && r.lastVersion > 0 {
 		return
 	}
-	log.Printf("[client] applying new config version=%d (web=%d, tcp=%d)", cfg.Version, len(cfg.WebServices), len(cfg.TCPServices))
+	log.Printf("[client] applying config version=%d tenant=%s quota_exceeded=%v (web=%d, tcp=%d)",
+		cfg.Version, cfg.TenantID, cfg.QuotaExceeded, len(cfg.WebServices), len(cfg.TCPServices))
 	_ = r.saveCache(cfg)
 	r.applyConfig(cfg)
 }
@@ -102,32 +103,31 @@ func (r *Runner) applyConfig(cfg config.ClientConfig) {
 	r.stopHelpers()
 	webTargets := make(map[string]frp.ClientProxyTarget)
 
-	for _, svc := range cfg.WebServices {
-		if !svc.Enabled {
-			continue
-		}
-		scheme := strings.ToLower(strings.TrimSpace(svc.TargetScheme))
-		if scheme == "" {
-			scheme = "http"
-		}
-		// Plain HTTP without custom Host header can be proxied directly by frpc
-		if scheme == "http" && strings.TrimSpace(svc.HostHeader) == "" {
-			webTargets[svc.ID] = frp.ClientProxyTarget{
-				LocalIP:   svc.TargetHost,
-				LocalPort: svc.TargetPort,
+	if !cfg.QuotaExceeded {
+		for _, svc := range cfg.WebServices {
+			if !svc.Enabled {
+				continue
 			}
-			continue
-		}
-		// Otherwise spin up a tiny loopback reverse proxy that sets Host, supports HTTPS LAN backends,
-		// and rewrites redirects pointing to host_header back to the external HTTPS subdomain.
-		port, err := r.startHelperProxy(svc, scheme, cfg.BaseDomain)
-		if err != nil {
-			log.Printf("[client] failed to start helper proxy for %s: %v", svc.ID, err)
-			continue
-		}
-		webTargets[svc.ID] = frp.ClientProxyTarget{
-			LocalIP:   "127.0.0.1",
-			LocalPort: port,
+			scheme := strings.ToLower(strings.TrimSpace(svc.TargetScheme))
+			if scheme == "" {
+				scheme = "http"
+			}
+			if scheme == "http" && strings.TrimSpace(svc.HostHeader) == "" {
+				webTargets[svc.ID] = frp.ClientProxyTarget{
+					LocalIP:   svc.TargetHost,
+					LocalPort: svc.TargetPort,
+				}
+				continue
+			}
+			port, err := r.startHelperProxy(svc, scheme, cfg.SubdomainPrefix, cfg.BaseDomain)
+			if err != nil {
+				log.Printf("[client] failed to start helper proxy for %s: %v", svc.ID, err)
+				continue
+			}
+			webTargets[svc.ID] = frp.ClientProxyTarget{
+				LocalIP:   "127.0.0.1",
+				LocalPort: port,
+			}
 		}
 	}
 
@@ -140,9 +140,10 @@ func (r *Runner) applyConfig(cfg config.ClientConfig) {
 		return
 	}
 	r.lastVersion = cfg.Version
+	r.lastQuotaExceeded = cfg.QuotaExceeded
 }
 
-func (r *Runner) startHelperProxy(svc config.WebService, scheme, baseDomain string) (int, error) {
+func (r *Runner) startHelperProxy(svc config.WebService, scheme, subdomainPrefix, baseDomain string) (int, error) {
 	targetURL := &url.URL{
 		Scheme: scheme,
 		Host:   fmt.Sprintf("%s:%d", svc.TargetHost, svc.TargetPort),
@@ -152,7 +153,8 @@ func (r *Runner) startHelperProxy(svc config.WebService, scheme, baseDomain stri
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	origDirector := proxy.Director
-	externalHost := fmt.Sprintf("%s.%s", strings.ToLower(svc.Subdomain), strings.ToLower(baseDomain))
+	fullSub := strings.ToLower(strings.TrimSpace(subdomainPrefix) + strings.TrimSpace(svc.Subdomain))
+	externalHost := fmt.Sprintf("%s.%s", fullSub, strings.ToLower(baseDomain))
 	hostHeader := strings.TrimSpace(svc.HostHeader)
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)

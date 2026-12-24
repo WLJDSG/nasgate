@@ -1,7 +1,7 @@
 package server
 
 import (
-	"crypto/subtle"
+	"bufio"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -9,8 +9,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"nasgate/internal/auth"
 	"nasgate/internal/caddy"
 	"nasgate/internal/config"
+	"nasgate/internal/quota"
 	"nasgate/internal/sshtunnel"
 	"nasgate/internal/tcpguard"
 )
@@ -27,37 +29,46 @@ import (
 //go:embed web/*
 var webFS embed.FS
 
-// App serves the NasGate admin portal, unified auth endpoints, and client sync API.
+type clientHeartbeat struct {
+	lastSeen time.Time
+	ip       string
+	version  int64
+}
+
+// App serves the multi-tenant NasGate admin portal, unified auth, frps HTTP plugin,
+// metering reverse proxy, and client sync API.
 type App struct {
 	store    *config.Store
+	tracker  *quota.Tracker
 	caddyMgr *caddy.Manager
 	tcpGuard *tcpguard.Manager
 	limiter  *auth.RateLimiter
 
-	mu                sync.RWMutex
-	lastClientSeen    time.Time
-	lastClientIP      string
-	lastClientVersion int64
+	mu         sync.RWMutex
+	heartbeats map[string]clientHeartbeat
 }
 
 // New constructs the HTTP server application.
-func New(store *config.Store, caddyMgr *caddy.Manager, tcpGuard *tcpguard.Manager) *App {
+func New(store *config.Store, tracker *quota.Tracker, caddyMgr *caddy.Manager, tcpGuard *tcpguard.Manager) *App {
 	return &App{
-		store:    store,
-		caddyMgr: caddyMgr,
-		tcpGuard: tcpGuard,
-		limiter:  auth.NewRateLimiter(10, 5*time.Minute, 15*time.Minute),
+		store:      store,
+		tracker:    tracker,
+		caddyMgr:   caddyMgr,
+		tcpGuard:   tcpGuard,
+		limiter:    auth.NewRateLimiter(10, 5*time.Minute, 15*time.Minute),
+		heartbeats: make(map[string]clientHeartbeat),
 	}
 }
 
-// Handler returns the root http.Handler.
+// Handler returns the control-plane http.Handler (bound to 127.0.0.1:18090).
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Forward auth endpoint for Caddy
+	// Loopback callbacks for Caddy & frps
 	mux.HandleFunc("/_nasgate/auth", a.handleForwardAuth)
+	mux.HandleFunc("/_nasgate/frp-plugin", a.handleFRPPlugin)
 
-	// Public login/logout & static assets
+	// Public login/logout & health
 	mux.HandleFunc("/login", a.handleLoginPage)
 	mux.HandleFunc("/api/auth/login", a.handleLogin)
 	mux.HandleFunc("/api/auth/logout", a.handleLogout)
@@ -65,26 +76,30 @@ func (a *App) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": a.store.Snapshot().Version})
 	})
 
-	// Client sync API (Bearer TUNNEL_TOKEN)
+	// Tenant client sync API (Bearer per-tenant TUNNEL_TOKEN)
 	mux.HandleFunc("/api/client/config", a.handleClientConfig)
 
-	// Authenticated admin APIs
-	mux.HandleFunc("/api/state", a.requireAdmin(a.handleGetState))
-	mux.HandleFunc("/api/web-services", a.requireAdmin(a.handleWebServices))
-	mux.HandleFunc("/api/web-services/", a.requireAdmin(a.handleWebServiceByID))
-	mux.HandleFunc("/api/tcp-services", a.requireAdmin(a.handleTCPServices))
-	mux.HandleFunc("/api/tcp-services/", a.requireAdmin(a.handleTCPServiceByID))
-	mux.HandleFunc("/api/allowlist", a.requireAdmin(a.handleAllowlist))
-	mux.HandleFunc("/api/allowlist/me", a.requireAdmin(a.handleAllowMe))
-	mux.HandleFunc("/api/allowlist/", a.requireAdmin(a.handleAllowlistByIP))
-	mux.HandleFunc("/api/ssh/key", a.requireAdmin(a.handleDownloadSSHKey))
-	mux.HandleFunc("/api/ssh/regen-key", a.requireAdmin(a.handleRegenSSHKey))
-	mux.HandleFunc("/api/ssh/password", a.requireAdmin(a.handleSetSSHPassword))
-	mux.HandleFunc("/api/security/password", a.requireAdmin(a.handleChangeAdminPassword))
-	mux.HandleFunc("/api/security/totp/setup", a.requireAdmin(a.handleTOTPSetup))
-	mux.HandleFunc("/api/security/totp/enable", a.requireAdmin(a.handleTOTPEnable))
-	mux.HandleFunc("/api/security/totp/disable", a.requireAdmin(a.handleTOTPDisable))
-	mux.HandleFunc("/api/security/revoke-sessions", a.requireAdmin(a.handleRevokeSessions))
+	// Tenant-scoped authenticated APIs
+	mux.HandleFunc("/api/state", a.requireTenant(a.handleGetState))
+	mux.HandleFunc("/api/web-services", a.requireTenant(a.handleWebServices))
+	mux.HandleFunc("/api/web-services/", a.requireTenant(a.handleWebServiceByID))
+	mux.HandleFunc("/api/tcp-services", a.requireTenant(a.handleTCPServices))
+	mux.HandleFunc("/api/tcp-services/", a.requireTenant(a.handleTCPServiceByID))
+	mux.HandleFunc("/api/allowlist", a.requireTenant(a.handleAllowlist))
+	mux.HandleFunc("/api/allowlist/me", a.requireTenant(a.handleAllowMe))
+	mux.HandleFunc("/api/allowlist/", a.requireTenant(a.handleAllowlistByIP))
+	mux.HandleFunc("/api/ssh/key", a.requireTenant(a.handleDownloadSSHKey))
+	mux.HandleFunc("/api/ssh/regen-key", a.requireTenant(a.handleRegenSSHKey))
+	mux.HandleFunc("/api/ssh/password", a.requireTenant(a.handleSetSSHPassword))
+	mux.HandleFunc("/api/security/password", a.requireTenant(a.handleChangePassword))
+	mux.HandleFunc("/api/security/totp/setup", a.requireTenant(a.handleTOTPSetup))
+	mux.HandleFunc("/api/security/totp/enable", a.requireTenant(a.handleTOTPEnable))
+	mux.HandleFunc("/api/security/totp/disable", a.requireTenant(a.handleTOTPDisable))
+	mux.HandleFunc("/api/security/revoke-sessions", a.requireTenant(a.handleRevokeSessions))
+
+	// Super-admin-only multi-tenant management APIs
+	mux.HandleFunc("/api/admin/tenants", a.requireSuperAdmin(a.handleAdminTenants))
+	mux.HandleFunc("/api/admin/tenants/", a.requireSuperAdmin(a.handleAdminTenantByID))
 
 	// Static files and main portal
 	subFS, _ := fs.Sub(webFS, "web")
@@ -95,13 +110,177 @@ func (a *App) Handler() http.Handler {
 	return mux
 }
 
+// MeteringProxyHandler forwards HTTP requests from Caddy (127.0.0.1:18091) to frps vhostHTTPPort,
+// enforcing tenant enabled/quota checks and counting outbound response bytes.
+func (a *App) MeteringProxyHandler(frpHTTPPort int) http.Handler {
+	targetURL := &url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("127.0.0.1:%d", frpHTTPPort),
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	rp.FlushInterval = -1
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenantID := strings.TrimSpace(r.Header.Get("X-NasGate-Tenant"))
+		if tenantID == "" {
+			tenantID = config.OwnerTenantID
+		}
+		cfg := a.store.Snapshot()
+		ten, _ := cfg.FindTenantByID(tenantID)
+		if ten == nil || !ten.Enabled || (a.tracker != nil && a.tracker.IsExceeded(tenantID)) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>访问已暂停</title><body style="font-family:sans-serif;background:#0f1419;color:#e6edf3;display:grid;place-items:center;min-height:100vh;margin:0"><div style="max-width:420px;padding:28px;border:1px solid #2a3744;border-radius:12px;background:#182028"><h2>服务暂不可用</h2><p style="color:#8b9bb0">该用户已停用或本月流量配额已用尽，次月 1 号将自动恢复。</p></div></body></html>`))
+			return
+		}
+		mw := &meteringWriter{ResponseWriter: w, tracker: a.tracker, tenantID: tenantID}
+		rp.ServeHTTP(mw, r)
+	})
+}
+
+type meteringWriter struct {
+	http.ResponseWriter
+	tracker  *quota.Tracker
+	tenantID string
+}
+
+func (mw *meteringWriter) Write(p []byte) (int, error) {
+	n, err := mw.ResponseWriter.Write(p)
+	if n > 0 && mw.tracker != nil {
+		mw.tracker.Add(mw.tenantID, int64(n))
+	}
+	return n, err
+}
+
+func (mw *meteringWriter) Flush() {
+	if f, ok := mw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (mw *meteringWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := mw.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("hijacker not supported")
+}
+
+// handleFRPPlugin enforces per-tenant auth and domain/port ownership for frps.
+func (a *App) handleFRPPlugin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"reject": true, "reject_reason": "method not allowed"})
+		return
+	}
+	op := r.URL.Query().Get("op")
+	var payload struct {
+		Content struct {
+			User struct {
+				User  string            `json:"user"`
+				Metas map[string]string `json:"metas"`
+			} `json:"user"`
+			// Login fields (top-level user/metas in frps Login op)
+			LoginUser  string            `json:"user_name"`
+			Metas      map[string]string `json:"metas"`
+			ProxyName  string            `json:"proxy_name"`
+			ProxyType  string            `json:"proxy_type"`
+			CustomDom  []string          `json:"custom_domains"`
+			RemotePort int               `json:"remote_port"`
+		} `json:"content"`
+	}
+	var raw map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": "invalid json"})
+		return
+	}
+	rawBytes, _ := json.Marshal(raw)
+	_ = json.Unmarshal(rawBytes, &payload)
+
+	// Extract user & tenant_token supporting both Login and NewProxy shapes in frp v0.61+
+	contentMap, _ := raw["content"].(map[string]any)
+	var tenantID, tenantToken string
+	if op == "Login" {
+		if u, ok := contentMap["user"].(string); ok {
+			tenantID = u
+		}
+		if metas, ok := contentMap["metas"].(map[string]any); ok {
+			if tok, ok := metas["tenant_token"].(string); ok {
+				tenantToken = tok
+			}
+		}
+	} else {
+		tenantID = payload.Content.User.User
+		if payload.Content.User.Metas != nil {
+			tenantToken = payload.Content.User.Metas["tenant_token"]
+		}
+	}
+
+	cfg := a.store.Snapshot()
+	ten, _ := cfg.FindTenantByToken(tenantToken)
+	if ten == nil || ten.ID != tenantID || !ten.Enabled {
+		writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": "invalid tenant credentials or tenant disabled"})
+		return
+	}
+	if a.tracker != nil && a.tracker.IsExceeded(ten.ID) {
+		writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": "monthly traffic quota exceeded"})
+		return
+	}
+
+	if op == "NewProxy" {
+		switch payload.Content.ProxyType {
+		case "http":
+			if len(payload.Content.CustomDom) == 0 {
+				writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": "missing custom_domains"})
+				return
+			}
+			allowed := make(map[string]bool)
+			for _, svc := range ten.WebServices {
+				if svc.Enabled {
+					fqdn := strings.ToLower(config.TenantFullSubdomain(*ten, svc) + "." + cfg.BaseDomain)
+					allowed[fqdn] = true
+				}
+			}
+			for _, dom := range payload.Content.CustomDom {
+				if !allowed[strings.ToLower(dom)] {
+					writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": fmt.Sprintf("domain %q not authorized for tenant %q", dom, ten.ID)})
+					return
+				}
+			}
+		case "tcp":
+			okPort := false
+			for _, svc := range ten.TCPServices {
+				if svc.Enabled && svc.VPSLocalPort == payload.Content.RemotePort {
+					okPort = true
+					break
+				}
+			}
+			if !okPort {
+				writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": fmt.Sprintf("remote_port %d not authorized for tenant %q", payload.Content.RemotePort, ten.ID)})
+				return
+			}
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": "unsupported proxy type"})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"reject": false, "unchange": true})
+}
+
 func (a *App) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 	c := a.store.Snapshot()
-	auth.ForwardAuthHandler(c.CookieSecret, c.SessionGen, c.AdminSubdomain, c.BaseDomain)(w, r)
+	lookup := func(tenantID string) (string, int64, bool, bool) {
+		cfg := a.store.Snapshot()
+		t, _ := cfg.FindTenantByID(tenantID)
+		if t == nil || !t.Enabled {
+			return cfg.CookieSecret, 0, false, false
+		}
+		exceeded := a.tracker != nil && a.tracker.IsExceeded(t.ID)
+		return cfg.CookieSecret, t.SessionGen, true, exceeded
+	}
+	auth.ForwardAuthHandler(lookup, c.AdminSubdomain, c.BaseDomain)(w, r)
 }
 
 func (a *App) handleLoginPage(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.checkSession(r); ok {
+	if _, _, ok := a.checkSession(r); ok {
 		c := a.store.Snapshot()
 		rd := auth.SafeRedirect(r.URL.Query().Get("rd"), c.BaseDomain, "/")
 		http.Redirect(w, r, rd, http.StatusFound)
@@ -121,7 +300,7 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := a.checkSession(r); !ok {
+	if _, _, ok := a.checkSession(r); !ok {
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return
 	}
@@ -155,24 +334,22 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := a.store.Snapshot()
-	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(c.AdminUser)) == 1
-	passOK := bcrypt.CompareHashAndPassword([]byte(c.AdminPassHash), []byte(req.Password)) == nil
-	if !userOK || !passOK {
+	t, _ := c.FindTenantByUsername(req.Username)
+	if t == nil || !t.Enabled || bcrypt.CompareHashAndPassword([]byte(t.PasswordHash), []byte(req.Password)) != nil {
 		a.limiter.RecordFailure(ip, time.Now())
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
-	if c.TOTPEnabled {
-		if !config.VerifyTOTP(c.TOTPSecret, req.TOTP, time.Now()) {
+	if t.TOTPEnabled {
+		if !config.VerifyTOTP(t.TOTPSecret, req.TOTP, time.Now()) {
 			a.limiter.RecordFailure(ip, time.Now())
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "两步验证码错误"})
 			return
 		}
 	}
 	a.limiter.RecordSuccess(ip)
-	tok := auth.SignSession(c.CookieSecret, c.AdminUser, c.SessionGen, time.Now())
-	secure := isHTTPS(r)
-	auth.SetSessionCookie(w, tok, c.BaseDomain, secure)
+	tok := auth.SignSession(c.CookieSecret, t.ID, t.Username, t.Role, t.SessionGen, time.Now())
+	auth.SetSessionCookie(w, tok, c.BaseDomain, isHTTPS(r))
 	rd := auth.SafeRedirect(req.Redirect, c.BaseDomain, "/")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": rd})
 }
@@ -185,66 +362,93 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 	c := a.store.Snapshot()
-	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if subtle.ConstantTimeCompare([]byte(got), []byte(c.TunnelToken)) != 1 {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid tunnel token"})
+	got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	t, _ := c.FindTenantByToken(got)
+	if t == nil || !t.Enabled {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid tunnel token or tenant disabled"})
 		return
 	}
 	a.mu.Lock()
-	a.lastClientSeen = time.Now()
-	a.lastClientIP = clientIP(r)
-	a.lastClientVersion = c.Version
+	a.heartbeats[t.ID] = clientHeartbeat{
+		lastSeen: time.Now(),
+		ip:       clientIP(r),
+		version:  c.Version,
+	}
 	a.mu.Unlock()
 
+	used := int64(0)
+	exceeded := false
+	if a.tracker != nil {
+		used = a.tracker.UsedBytes(t.ID)
+		exceeded = a.tracker.IsExceeded(t.ID)
+	}
+
 	writeJSON(w, http.StatusOK, config.ClientConfig{
-		Version:       c.Version,
-		FRPServerAddr: c.FRPPublicAddr,
-		FRPServerPort: c.FRPBindPort,
-		BaseDomain:    c.BaseDomain,
-		WebServices:   c.WebServices,
-		TCPServices:   c.TCPServices,
+		Version:         c.Version,
+		TenantID:        t.ID,
+		FRPServerAddr:   c.FRPPublicAddr,
+		FRPServerPort:   c.FRPBindPort,
+		FRPAuthToken:    c.FRPAuthToken,
+		BaseDomain:      c.BaseDomain,
+		SubdomainPrefix: t.SubdomainPrefix,
+		QuotaExceeded:   exceeded,
+		QuotaGiB:        t.QuotaGiB,
+		UsedBytes:       used,
+		WebServices:     t.WebServices,
+		TCPServices:     t.TCPServices,
 	})
 }
 
-func (a *App) handleGetState(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleGetState(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	c := a.store.Snapshot()
 	a.mu.RLock()
-	seen := a.lastClientSeen
-	cip := a.lastClientIP
-	cver := a.lastClientVersion
+	hb := a.heartbeats[ten.ID]
 	a.mu.RUnlock()
-	online := !seen.IsZero() && time.Since(seen) < 25*time.Second
+	online := !hb.lastSeen.IsZero() && time.Since(hb.lastSeen) < 25*time.Second
 	seenStr := ""
-	if !seen.IsZero() {
-		seenStr = seen.Format(time.RFC3339)
+	if !hb.lastSeen.IsZero() {
+		seenStr = hb.lastSeen.Format(time.RFC3339)
+	}
+	used := ten.UsedBytes
+	exceeded := false
+	if a.tracker != nil {
+		used = a.tracker.UsedBytes(ten.ID)
+		exceeded = a.tracker.IsExceeded(ten.ID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":         c.Version,
-		"base_domain":     c.BaseDomain,
-		"admin_subdomain": c.AdminSubdomain,
-		"frp_public_addr": c.FRPPublicAddr,
-		"frp_bind_port":   c.FRPBindPort,
-		"ssh_tunnel_port": c.SSHTunnelPort,
-		"ssh_tunnel_user": c.SSHTunnelUser,
-		"ssh_has_key":     c.SSHTunnelPublicKey != "",
-		"ssh_has_pass":    c.SSHTunnelPassHash != "",
-		"totp_enabled":    c.TOTPEnabled,
-		"admin_user":      c.AdminUser,
-		"your_ip":         clientIP(r),
+		"version":          c.Version,
+		"base_domain":      c.BaseDomain,
+		"admin_subdomain":  c.AdminSubdomain,
+		"frp_public_addr":  c.FRPPublicAddr,
+		"frp_bind_port":    c.FRPBindPort,
+		"ssh_tunnel_port":  c.SSHTunnelPort,
+		"tenant_id":        ten.ID,
+		"role":             ten.Role,
+		"subdomain_prefix": ten.SubdomainPrefix,
+		"tunnel_token":     ten.TunnelToken,
+		"ssh_tunnel_user":  ten.SSHTunnelUser,
+		"ssh_has_key":      ten.SSHTunnelPublicKey != "",
+		"ssh_has_pass":     ten.SSHTunnelPassHash != "",
+		"totp_enabled":     ten.TOTPEnabled,
+		"admin_user":       ten.Username,
+		"quota_gib":        ten.QuotaGiB,
+		"used_bytes":       used,
+		"quota_exceeded":   exceeded,
+		"your_ip":          clientIP(r),
 		"client_status": map[string]any{
 			"online":    online,
 			"last_seen": seenStr,
-			"ip":        cip,
-			"version":   cver,
+			"ip":        hb.ip,
+			"version":   hb.version,
 		},
-		"web_services": c.WebServices,
-		"tcp_services": c.TCPServices,
-		"ip_allowlist": c.IPAllowlist,
+		"web_services": ten.WebServices,
+		"tcp_services": ten.TCPServices,
+		"ip_allowlist": ten.IPAllowlist,
 	})
 }
 
-func (a *App) handleWebServices(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleWebServices(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -262,15 +466,19 @@ func (a *App) handleWebServices(w http.ResponseWriter, r *http.Request) {
 		ws.TargetScheme = "http"
 	}
 	updated, err := a.store.Update(func(c *config.Config) error {
-		if err := config.ValidateWebService(ws, c.AdminSubdomain); err != nil {
+		t, _ := c.FindTenantByID(ten.ID)
+		if t == nil {
+			return fmt.Errorf("tenant not found")
+		}
+		if err := config.ValidateWebService(*c, *t, ws, ""); err != nil {
 			return err
 		}
-		for _, existing := range c.WebServices {
-			if existing.ID == ws.ID || strings.EqualFold(existing.Subdomain, ws.Subdomain) {
-				return fmt.Errorf("子域名或 ID %q 已存在", ws.Subdomain)
+		for _, existing := range t.WebServices {
+			if existing.ID == ws.ID {
+				return fmt.Errorf("服务 ID %q 已存在", ws.ID)
 			}
 		}
-		c.WebServices = append(c.WebServices, ws)
+		t.WebServices = append(t.WebServices, ws)
 		return nil
 	})
 	if err != nil {
@@ -281,7 +489,7 @@ func (a *App) handleWebServices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": updated.Version, "service": ws})
 }
 
-func (a *App) handleWebServiceByID(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleWebServiceByID(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/web-services/")
 	if id == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id"})
@@ -300,16 +508,19 @@ func (a *App) handleWebServiceByID(w http.ResponseWriter, r *http.Request) {
 			ws.TargetScheme = "http"
 		}
 		updated, err := a.store.Update(func(c *config.Config) error {
-			if err := config.ValidateWebService(ws, c.AdminSubdomain); err != nil {
+			t, _ := c.FindTenantByID(ten.ID)
+			if t == nil {
+				return fmt.Errorf("tenant not found")
+			}
+			if err := config.ValidateWebService(*c, *t, ws, id); err != nil {
 				return err
 			}
 			found := false
-			for i, existing := range c.WebServices {
+			for i, existing := range t.WebServices {
 				if existing.ID == id {
-					c.WebServices[i] = ws
+					t.WebServices[i] = ws
 					found = true
-				} else if strings.EqualFold(existing.Subdomain, ws.Subdomain) {
-					return fmt.Errorf("子域名 %q 已被其他服务占用", ws.Subdomain)
+					break
 				}
 			}
 			if !found {
@@ -325,9 +536,13 @@ func (a *App) handleWebServiceByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": updated.Version, "service": ws})
 	case http.MethodDelete:
 		updated, err := a.store.Update(func(c *config.Config) error {
-			out := make([]config.WebService, 0, len(c.WebServices))
+			t, _ := c.FindTenantByID(ten.ID)
+			if t == nil {
+				return fmt.Errorf("tenant not found")
+			}
+			out := make([]config.WebService, 0, len(t.WebServices))
 			found := false
-			for _, existing := range c.WebServices {
+			for _, existing := range t.WebServices {
 				if existing.ID == id {
 					found = true
 					continue
@@ -337,7 +552,7 @@ func (a *App) handleWebServiceByID(w http.ResponseWriter, r *http.Request) {
 			if !found {
 				return fmt.Errorf("服务 %q 不存在", id)
 			}
-			c.WebServices = out
+			t.WebServices = out
 			return nil
 		})
 		if err != nil {
@@ -351,7 +566,7 @@ func (a *App) handleWebServiceByID(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *App) handleTCPServices(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleTCPServices(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -365,29 +580,32 @@ func (a *App) handleTCPServices(w http.ResponseWriter, r *http.Request) {
 		ts.ID = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ts.Name), " ", "-"))
 	}
 	updated, err := a.store.Update(func(c *config.Config) error {
-		if err := config.ValidateTCPService(ts); err != nil {
+		t, _ := c.FindTenantByID(ten.ID)
+		if t == nil {
+			return fmt.Errorf("tenant not found")
+		}
+		if err := config.ValidateTCPService(*c, ten.ID, ts, ""); err != nil {
 			return err
 		}
-		for _, existing := range c.TCPServices {
-			if existing.ID == ts.ID || existing.VPSLocalPort == ts.VPSLocalPort {
-				return fmt.Errorf("ID 或 VPS 内部端口 %d 已存在", ts.VPSLocalPort)
-			}
-			if ts.PublicPort > 0 && existing.PublicPort == ts.PublicPort {
-				return fmt.Errorf("公网临时端口 %d 已存在", ts.PublicPort)
+		for _, existing := range t.TCPServices {
+			if existing.ID == ts.ID {
+				return fmt.Errorf("TCP 服务 ID %q 已存在", ts.ID)
 			}
 		}
-		c.TCPServices = append(c.TCPServices, ts)
+		t.TCPServices = append(t.TCPServices, ts)
 		return nil
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	a.tcpGuard.Reconcile()
+	if a.tcpGuard != nil {
+		a.tcpGuard.Reconcile()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": updated.Version, "service": ts})
 }
 
-func (a *App) handleTCPServiceByID(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleTCPServiceByID(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/tcp-services/")
 	switch r.Method {
 	case http.MethodPut:
@@ -398,18 +616,19 @@ func (a *App) handleTCPServiceByID(w http.ResponseWriter, r *http.Request) {
 		}
 		ts.ID = id
 		updated, err := a.store.Update(func(c *config.Config) error {
-			if err := config.ValidateTCPService(ts); err != nil {
+			t, _ := c.FindTenantByID(ten.ID)
+			if t == nil {
+				return fmt.Errorf("tenant not found")
+			}
+			if err := config.ValidateTCPService(*c, ten.ID, ts, id); err != nil {
 				return err
 			}
 			found := false
-			for i, existing := range c.TCPServices {
+			for i, existing := range t.TCPServices {
 				if existing.ID == id {
-					c.TCPServices[i] = ts
+					t.TCPServices[i] = ts
 					found = true
-				} else if existing.VPSLocalPort == ts.VPSLocalPort {
-					return fmt.Errorf("VPS 内部端口 %d 已被占用", ts.VPSLocalPort)
-				} else if ts.PublicPort > 0 && existing.PublicPort == ts.PublicPort {
-					return fmt.Errorf("公网临时端口 %d 已被占用", ts.PublicPort)
+					break
 				}
 			}
 			if !found {
@@ -421,13 +640,19 @@ func (a *App) handleTCPServiceByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		a.tcpGuard.Reconcile()
+		if a.tcpGuard != nil {
+			a.tcpGuard.Reconcile()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": updated.Version, "service": ts})
 	case http.MethodDelete:
 		updated, err := a.store.Update(func(c *config.Config) error {
-			out := make([]config.TCPService, 0, len(c.TCPServices))
+			t, _ := c.FindTenantByID(ten.ID)
+			if t == nil {
+				return fmt.Errorf("tenant not found")
+			}
+			out := make([]config.TCPService, 0, len(t.TCPServices))
 			found := false
-			for _, existing := range c.TCPServices {
+			for _, existing := range t.TCPServices {
 				if existing.ID == id {
 					found = true
 					continue
@@ -437,29 +662,31 @@ func (a *App) handleTCPServiceByID(w http.ResponseWriter, r *http.Request) {
 			if !found {
 				return fmt.Errorf("TCP 服务 %q 不存在", id)
 			}
-			c.TCPServices = out
+			t.TCPServices = out
 			return nil
 		})
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
-		a.tcpGuard.Reconcile()
+		if a.tcpGuard != nil {
+			a.tcpGuard.Reconcile()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": updated.Version})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (a *App) handleAllowlist(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleAllowlist(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, a.store.Snapshot().IPAllowlist)
+		writeJSON(w, http.StatusOK, ten.IPAllowlist)
 		return
 	}
 	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 }
 
-func (a *App) handleAllowMe(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleAllowMe(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -478,71 +705,86 @@ func (a *App) handleAllowMe(w http.ResponseWriter, r *http.Request) {
 	if note == "" {
 		note = "网页一键放行"
 	}
-	updated, err := a.store.Update(func(c *config.Config) error {
-		kept := make([]config.IPAllowEntry, 0, len(c.IPAllowlist)+1)
-		for _, e := range c.IPAllowlist {
+	var list []config.IPAllowEntry
+	_, err := a.store.Update(func(c *config.Config) error {
+		t, _ := c.FindTenantByID(ten.ID)
+		if t == nil {
+			return fmt.Errorf("tenant not found")
+		}
+		kept := make([]config.IPAllowEntry, 0, len(t.IPAllowlist)+1)
+		for _, e := range t.IPAllowlist {
 			if e.IP != ip {
 				kept = append(kept, e)
 			}
 		}
 		kept = append(kept, config.IPAllowEntry{IP: ip, Note: note, ExpiresAt: exp})
-		c.IPAllowlist = kept
+		t.IPAllowlist = kept
+		list = kept
 		return nil
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip, "expires_at": exp, "ip_allowlist": updated.IPAllowlist})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip, "expires_at": exp, "ip_allowlist": list})
 }
 
-func (a *App) handleAllowlistByIP(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleAllowlistByIP(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodDelete {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	targetIP := strings.TrimPrefix(r.URL.Path, "/api/allowlist/")
-	updated, err := a.store.Update(func(c *config.Config) error {
-		kept := make([]config.IPAllowEntry, 0, len(c.IPAllowlist))
-		for _, e := range c.IPAllowlist {
+	var list []config.IPAllowEntry
+	_, err := a.store.Update(func(c *config.Config) error {
+		t, _ := c.FindTenantByID(ten.ID)
+		if t == nil {
+			return fmt.Errorf("tenant not found")
+		}
+		kept := make([]config.IPAllowEntry, 0, len(t.IPAllowlist))
+		for _, e := range t.IPAllowlist {
 			if e.IP != targetIP {
 				kept = append(kept, e)
 			}
 		}
-		c.IPAllowlist = kept
+		t.IPAllowlist = kept
+		list = kept
 		return nil
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip_allowlist": updated.IPAllowlist})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip_allowlist": list})
 }
 
-func (a *App) handleDownloadSSHKey(w http.ResponseWriter, r *http.Request) {
-	privPath := filepath.Join(a.store.DataDir(), "navicat_id_ed25519")
+func (a *App) handleDownloadSSHKey(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
+	privPath := config.TenantSSHKeyPath(a.store.DataDir(), ten.ID)
 	b, err := os.ReadFile(privPath)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "私钥文件不存在，请先点击重新生成"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "私钥文件不存在，请先点击重置私钥"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pem-file")
-	w.Header().Set("Content-Disposition", `attachment; filename="nasgate_navicat_ed25519.pem"`)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="nasgate_%s_ed25519.pem"`, ten.ID))
 	_, _ = w.Write(b)
 }
 
-func (a *App) handleRegenSSHKey(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleRegenSSHKey(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	pub, err := sshtunnel.EnsureClientKeypair(a.store.DataDir(), true)
+	pub, err := sshtunnel.EnsureTenantKeypair(a.store.DataDir(), ten.ID, true)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	_, err = a.store.Update(func(c *config.Config) error {
-		c.SSHTunnelPublicKey = pub
+		t, _ := c.FindTenantByID(ten.ID)
+		if t != nil {
+			t.SSHTunnelPublicKey = pub
+		}
 		return nil
 	})
 	if err != nil {
@@ -552,7 +794,7 @@ func (a *App) handleRegenSSHKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (a *App) handleSetSSHPassword(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleSetSSHPassword(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -578,7 +820,10 @@ func (a *App) handleSetSSHPassword(w http.ResponseWriter, r *http.Request) {
 		hashStr = string(h)
 	}
 	_, err := a.store.Update(func(c *config.Config) error {
-		c.SSHTunnelPassHash = hashStr
+		t, _ := c.FindTenantByID(ten.ID)
+		if t != nil {
+			t.SSHTunnelPassHash = hashStr
+		}
 		return nil
 	})
 	if err != nil {
@@ -588,7 +833,7 @@ func (a *App) handleSetSSHPassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ssh_has_pass": hashStr != ""})
 }
 
-func (a *App) handleChangeAdminPassword(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -605,40 +850,48 @@ func (a *App) handleChangeAdminPassword(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	var newGen int64
 	updated, err := a.store.Update(func(c *config.Config) error {
-		c.AdminPassHash = string(h)
-		c.SessionGen++
+		t, _ := c.FindTenantByID(ten.ID)
+		if t != nil {
+			t.PasswordHash = string(h)
+			t.SessionGen++
+			newGen = t.SessionGen
+		}
 		return nil
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	tok := auth.SignSession(updated.CookieSecret, updated.AdminUser, updated.SessionGen, time.Now())
+	tok := auth.SignSession(updated.CookieSecret, ten.ID, ten.Username, ten.Role, newGen, time.Now())
 	auth.SetSessionCookie(w, tok, updated.BaseDomain, isHTTPS(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (a *App) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleTOTPSetup(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	secret := config.GenerateTOTPSecret()
-	updated, err := a.store.Update(func(c *config.Config) error {
-		c.TOTPSecret = secret
-		c.TOTPEnabled = false
+	_, err := a.store.Update(func(c *config.Config) error {
+		t, _ := c.FindTenantByID(ten.ID)
+		if t != nil {
+			t.TOTPSecret = secret
+			t.TOTPEnabled = false
+		}
 		return nil
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	uri := config.OTPAuthURL("NasGate", updated.AdminUser, secret)
+	uri := config.OTPAuthURL("NasGate", ten.Username, secret)
 	writeJSON(w, http.StatusOK, map[string]any{"secret": secret, "otpauth_url": uri})
 }
 
-func (a *App) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleTOTPEnable(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -647,13 +900,15 @@ func (a *App) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		Code string `json:"code"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	c := a.store.Snapshot()
-	if c.TOTPSecret == "" || !config.VerifyTOTP(c.TOTPSecret, req.Code, time.Now()) {
+	if ten.TOTPSecret == "" || !config.VerifyTOTP(ten.TOTPSecret, req.Code, time.Now()) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "验证码不正确，请核对手机时间与密钥"})
 		return
 	}
 	_, err := a.store.Update(func(cfg *config.Config) error {
-		cfg.TOTPEnabled = true
+		t, _ := cfg.FindTenantByID(ten.ID)
+		if t != nil {
+			t.TOTPEnabled = true
+		}
 		return nil
 	})
 	if err != nil {
@@ -663,14 +918,17 @@ func (a *App) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (a *App) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleTOTPDisable(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	_, err := a.store.Update(func(cfg *config.Config) error {
-		cfg.TOTPEnabled = false
-		cfg.TOTPSecret = ""
+		t, _ := cfg.FindTenantByID(ten.ID)
+		if t != nil {
+			t.TOTPEnabled = false
+			t.TOTPSecret = ""
+		}
 		return nil
 	})
 	if err != nil {
@@ -680,13 +938,16 @@ func (a *App) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request, ten config.Tenant) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	updated, err := a.store.Update(func(cfg *config.Config) error {
-		cfg.SessionGen++
+		t, _ := cfg.FindTenantByID(ten.ID)
+		if t != nil {
+			t.SessionGen++
+		}
 		return nil
 	})
 	if err != nil {
@@ -697,23 +958,284 @@ func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (a *App) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := a.checkSession(r); !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+// --- Super Admin Multi-Tenant Management ---
+
+func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ config.Tenant) {
+	switch r.Method {
+	case http.MethodGet:
+		c := a.store.Snapshot()
+		a.mu.RLock()
+		items := make([]map[string]any, 0, len(c.Tenants))
+		for _, t := range c.Tenants {
+			hb := a.heartbeats[t.ID]
+			online := !hb.lastSeen.IsZero() && time.Since(hb.lastSeen) < 25*time.Second
+			used := t.UsedBytes
+			exceeded := false
+			if a.tracker != nil {
+				used = a.tracker.UsedBytes(t.ID)
+				exceeded = a.tracker.IsExceeded(t.ID)
+			}
+			items = append(items, map[string]any{
+				"id":               t.ID,
+				"role":             t.Role,
+				"username":         t.Username,
+				"subdomain_prefix": t.SubdomainPrefix,
+				"ssh_tunnel_user":  t.SSHTunnelUser,
+				"tunnel_token":     t.TunnelToken,
+				"quota_gib":        t.QuotaGiB,
+				"used_bytes":       used,
+				"quota_month":      t.QuotaMonth,
+				"quota_exceeded":   exceeded,
+				"enabled":          t.Enabled,
+				"web_count":        len(t.WebServices),
+				"tcp_count":        len(t.TCPServices),
+				"online":           online,
+			})
+		}
+		a.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{"tenants": items})
+	case http.MethodPost:
+		var req struct {
+			ID              string  `json:"id"`
+			Username        string  `json:"username"`
+			Password        string  `json:"password"`
+			SubdomainPrefix string  `json:"subdomain_prefix"`
+			QuotaGiB        float64 `json:"quota_gib"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
 			return
 		}
-		next(w, r)
+		req.ID = strings.ToLower(strings.TrimSpace(req.ID))
+		if err := config.ValidateTenantID(req.ID); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		req.Username = strings.TrimSpace(req.Username)
+		if req.Username == "" {
+			req.Username = req.ID
+		}
+		if len(req.Password) < 8 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "初始密码至少 8 位"})
+			return
+		}
+		if req.QuotaGiB < 0 {
+			req.QuotaGiB = 30
+		}
+		prefix := strings.ToLower(strings.TrimSpace(req.SubdomainPrefix))
+		if prefix == "" {
+			prefix = req.ID + "-"
+		}
+		if !strings.HasSuffix(prefix, "-") {
+			prefix += "-"
+		}
+
+		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		pubKey, err := sshtunnel.EnsureTenantKeypair(a.store.DataDir(), req.ID, true)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		newTenant := config.Tenant{
+			ID:                 req.ID,
+			Role:               config.RoleUser,
+			Username:           req.Username,
+			PasswordHash:       string(hash),
+			SessionGen:         1,
+			SubdomainPrefix:    prefix,
+			TunnelToken:        config.RandomHex(24),
+			SSHTunnelUser:      req.ID,
+			SSHTunnelPublicKey: pubKey,
+			QuotaGiB:           req.QuotaGiB,
+			QuotaMonth:         config.CurrentMonth(),
+			Enabled:            true,
+			WebServices:        []config.WebService{},
+			TCPServices:        []config.TCPService{},
+			IPAllowlist:        []config.IPAllowEntry{},
+		}
+		updated, err := a.store.Update(func(c *config.Config) error {
+			if t, _ := c.FindTenantByID(newTenant.ID); t != nil {
+				return fmt.Errorf("用户 ID %q 已存在", newTenant.ID)
+			}
+			if t, _ := c.FindTenantByUsername(newTenant.Username); t != nil {
+				return fmt.Errorf("登录用户名 %q 已被占用", newTenant.Username)
+			}
+			if t, _ := c.FindTenantBySSHUser(newTenant.SSHTunnelUser); t != nil {
+				return fmt.Errorf("SSH 用户名 %q 已被占用", newTenant.SSHTunnelUser)
+			}
+			c.Tenants = append(c.Tenants, newTenant)
+			return nil
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		serverURL := fmt.Sprintf("https://%s.%s", updated.AdminSubdomain, updated.BaseDomain)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"id":           newTenant.ID,
+			"username":     newTenant.Username,
+			"server_url":   serverURL,
+			"tunnel_token": newTenant.TunnelToken,
+			"quota_gib":    newTenant.QuotaGiB,
+			"prefix":       newTenant.SubdomainPrefix,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (a *App) checkSession(r *http.Request) (string, bool) {
+func (a *App) handleAdminTenantByID(w http.ResponseWriter, r *http.Request, _ config.Tenant) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/admin/tenants/")
+	if strings.HasSuffix(rest, "/reset-quota") && r.Method == http.MethodPost {
+		id := strings.TrimSuffix(rest, "/reset-quota")
+		if a.tracker != nil {
+			a.tracker.ResetTenant(id)
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	id := strings.TrimSpace(rest)
+	switch r.Method {
+	case http.MethodPut:
+		var req struct {
+			Enabled    *bool    `json:"enabled"`
+			QuotaGiB   *float64 `json:"quota_gib"`
+			NewPass    string   `json:"new_password"`
+			RegenToken bool     `json:"regen_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
+			return
+		}
+		var newToken string
+		_, err := a.store.Update(func(c *config.Config) error {
+			t, _ := c.FindTenantByID(id)
+			if t == nil {
+				return fmt.Errorf("用户 %q 不存在", id)
+			}
+			if req.Enabled != nil {
+				if t.ID == config.OwnerTenantID && !*req.Enabled {
+					return fmt.Errorf("不能停用主管理员账号")
+				}
+				t.Enabled = *req.Enabled
+			}
+			if req.QuotaGiB != nil && *req.QuotaGiB >= 0 {
+				t.QuotaGiB = *req.QuotaGiB
+			}
+			if strings.TrimSpace(req.NewPass) != "" {
+				if len(req.NewPass) < 8 {
+					return fmt.Errorf("新密码至少 8 位")
+				}
+				h, err := bcrypt.GenerateFromPassword([]byte(req.NewPass), bcrypt.DefaultCost)
+				if err != nil {
+					return err
+				}
+				t.PasswordHash = string(h)
+				t.SessionGen++
+			}
+			if req.RegenToken {
+				t.TunnelToken = config.RandomHex(24)
+			}
+			newToken = t.TunnelToken
+			return nil
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		a.reloadCaddyAsync()
+		if a.tcpGuard != nil {
+			a.tcpGuard.Reconcile()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tunnel_token": newToken})
+	case http.MethodDelete:
+		if id == config.OwnerTenantID {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能删除主管理员账号"})
+			return
+		}
+		_, err := a.store.Update(func(c *config.Config) error {
+			out := make([]config.Tenant, 0, len(c.Tenants))
+			found := false
+			for _, t := range c.Tenants {
+				if t.ID == id {
+					found = true
+					continue
+				}
+				out = append(out, t)
+			}
+			if !found {
+				return fmt.Errorf("用户 %q 不存在", id)
+			}
+			c.Tenants = out
+			return nil
+		})
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		priv := config.TenantSSHKeyPath(a.store.DataDir(), id)
+		_ = os.Remove(priv)
+		_ = os.Remove(priv + ".pub")
+		a.reloadCaddyAsync()
+		if a.tcpGuard != nil {
+			a.tcpGuard.Reconcile()
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+type tenantHandler func(http.ResponseWriter, *http.Request, config.Tenant)
+
+func (a *App) requireTenant(next tenantHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, ten, ok := a.checkSession(r)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(w, r, ten)
+	}
+}
+
+func (a *App) requireSuperAdmin(next tenantHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, ten, ok := a.checkSession(r)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if ten.Role != config.RoleAdmin {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅超级管理员可管理用户"})
+			return
+		}
+		next(w, r, ten)
+	}
+}
+
+func (a *App) checkSession(r *http.Request) (auth.SessionInfo, config.Tenant, bool) {
+	var zeroInfo auth.SessionInfo
+	var zeroTen config.Tenant
 	c := a.store.Snapshot()
 	ck, err := r.Cookie(auth.CookieName)
 	if err != nil {
-		return "", false
+		return zeroInfo, zeroTen, false
 	}
-	return auth.VerifySession(c.CookieSecret, ck.Value, c.SessionGen, time.Now())
+	info, ok := auth.VerifySession(c.CookieSecret, ck.Value, time.Now())
+	if !ok {
+		return zeroInfo, zeroTen, false
+	}
+	ten, _ := c.FindTenantByID(info.TenantID)
+	if ten == nil || !ten.Enabled || ten.SessionGen != info.Gen {
+		return zeroInfo, zeroTen, false
+	}
+	return info, *ten, true
 }
 
 func (a *App) reloadCaddyAsync() {

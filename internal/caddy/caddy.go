@@ -18,6 +18,7 @@ const caddyfilePath = "/tmp/nasgate.Caddyfile"
 type Manager struct {
 	store     *config.Store
 	adminPort int
+	meterPort int
 	enabled   bool
 
 	mu  sync.Mutex
@@ -25,15 +26,18 @@ type Manager struct {
 }
 
 // New creates a new Caddy manager.
-func New(store *config.Store, adminPort int, enabled bool) *Manager {
+// adminPort is the control-plane/login HTTP server (18090).
+// meterPort is the tenant-aware metering reverse proxy (18091) sitting in front of frps vhostHTTPPort.
+func New(store *config.Store, adminPort, meterPort int, enabled bool) *Manager {
 	return &Manager{
 		store:     store,
 		adminPort: adminPort,
+		meterPort: meterPort,
 		enabled:   enabled,
 	}
 }
 
-// Render builds the Caddyfile content from current config and optional /data/extra.caddy.
+// Render builds the Caddyfile content from current multi-tenant config and optional /data/extra.caddy.
 func (m *Manager) Render(c config.Config) string {
 	var b strings.Builder
 	b.WriteString("{\n")
@@ -50,27 +54,34 @@ func (m *Manager) Render(c config.Config) string {
 		b.WriteString("}\n\n")
 	}
 
-	// Enabled Web services
-	for _, svc := range c.WebServices {
-		if !svc.Enabled || c.BaseDomain == "" || svc.Subdomain == "" {
+	// Enabled Web services across all enabled tenants
+	for _, t := range c.Tenants {
+		if !t.Enabled || c.BaseDomain == "" {
 			continue
 		}
-		fqdn := fmt.Sprintf("%s.%s", strings.ToLower(svc.Subdomain), strings.ToLower(c.BaseDomain))
-		b.WriteString(fmt.Sprintf("%s {\n", fqdn))
-		if svc.RequireAuth {
-			b.WriteString(fmt.Sprintf("    forward_auth 127.0.0.1:%d {\n", m.adminPort))
-			b.WriteString("        uri /_nasgate/auth\n")
+		for _, svc := range t.WebServices {
+			if !svc.Enabled || svc.Subdomain == "" {
+				continue
+			}
+			fullSub := config.TenantFullSubdomain(t, svc)
+			fqdn := fmt.Sprintf("%s.%s", fullSub, strings.ToLower(c.BaseDomain))
+			b.WriteString(fmt.Sprintf("%s {\n", fqdn))
+			if svc.RequireAuth {
+				b.WriteString(fmt.Sprintf("    forward_auth 127.0.0.1:%d {\n", m.adminPort))
+				b.WriteString(fmt.Sprintf("        uri /_nasgate/auth?tenant=%s\n", t.ID))
+				b.WriteString("        header_up X-Forwarded-Proto {scheme}\n")
+				b.WriteString("        header_up X-Forwarded-Host {host}\n")
+				b.WriteString("        header_up X-Forwarded-Uri {uri}\n")
+				b.WriteString("    }\n")
+			}
+			b.WriteString(fmt.Sprintf("    reverse_proxy 127.0.0.1:%d {\n", m.meterPort))
+			b.WriteString("        header_up Host {host}\n")
+			b.WriteString(fmt.Sprintf("        header_up X-NasGate-Tenant %s\n", t.ID))
 			b.WriteString("        header_up X-Forwarded-Proto {scheme}\n")
-			b.WriteString("        header_up X-Forwarded-Host {host}\n")
-			b.WriteString("        header_up X-Forwarded-Uri {uri}\n")
+			b.WriteString("        header_up X-Forwarded-For {remote_host}\n")
 			b.WriteString("    }\n")
+			b.WriteString("}\n\n")
 		}
-		b.WriteString(fmt.Sprintf("    reverse_proxy 127.0.0.1:%d {\n", c.FRPVhostHTTPPort))
-		b.WriteString("        header_up Host {host}\n")
-		b.WriteString("        header_up X-Forwarded-Proto {scheme}\n")
-		b.WriteString("        header_up X-Forwarded-For {remote_host}\n")
-		b.WriteString("    }\n")
-		b.WriteString("}\n\n")
 	}
 
 	// Optional extra site rules (e.g. OneBoard signaling proxy on the same VPS)

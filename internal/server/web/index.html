@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>NasGate · 家庭 NAS 公网网关</title>
+  <title>NasGate · 家庭 NAS 多租户公网网关</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -17,6 +17,8 @@
         </div>
       </div>
       <div class="topbar-right">
+        <span class="badge" id="userBadge"></span>
+        <span class="badge" id="quotaBadge"></span>
         <span class="badge" id="nasBadge"><span class="dot"></span><span>NAS 检测中</span></span>
         <button class="btn btn-sm" id="logoutBtn">退出登录</button>
       </div>
@@ -27,6 +29,7 @@
       <button class="tab" data-tab="web">Web 服务</button>
       <button class="tab" data-tab="tcp">数据库 / TCP (Navicat)</button>
       <button class="tab" data-tab="client">NAS 客户端</button>
+      <button class="tab" data-tab="tenants" id="tenantsTabBtn" style="display:none">租户管理 (多用户)</button>
       <button class="tab" data-tab="security">安全设置</button>
     </nav>
 
@@ -34,7 +37,7 @@
 
     <section class="panel" id="tab-web">
       <div class="section-title">
-        <span>已配置的 Web 反向代理服务（改完自动热更新 Caddy 与 NAS frpc）</span>
+        <span>我的 Web 反向代理服务（改完自动热更新 Caddy 与 NAS frpc）</span>
         <button class="btn btn-primary btn-sm" id="addWebBtn">+ 添加 Web 服务</button>
       </div>
       <div class="table-wrap">
@@ -57,7 +60,7 @@
     <section class="panel" id="tab-tcp">
       <div class="card" style="margin-bottom:16px">
         <div class="card-head">
-          <h3 class="card-title">Navicat / DataGrip SSH 隧道连接参数（默认推荐，公网零裸露端口）</h3>
+          <h3 class="card-title">Navicat / DataGrip SSH 隧道连接参数（我的专属密钥，严格隔离）</h3>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <a class="btn btn-primary btn-sm" href="/api/ssh/key">下载私钥 (.pem)</a>
             <button class="btn btn-sm" id="regenSSHKeyBtn">重置私钥</button>
@@ -68,7 +71,7 @@
       </div>
 
       <div class="section-title">
-        <span>TCP / 数据库服务清单</span>
+        <span>我的 TCP / 数据库服务清单</span>
         <button class="btn btn-primary btn-sm" id="addTCPBtn">+ 添加 TCP 服务</button>
       </div>
       <div class="table-wrap" style="margin-bottom:18px">
@@ -89,7 +92,7 @@
 
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">临时 IP 白名单直连（给不支持 SSH 隧道的本地代码/工具用）</h3>
+          <h3 class="card-title">临时 IP 白名单直连（仅对我名下 TCP 端口生效）</h3>
           <button class="btn btn-primary btn-sm" id="allowMeBtn">放行我当前 IP (12 小时)</button>
         </div>
         <p class="card-desc">当前访问 IP：<code id="yourIP">-</code>（未在白名单的 IP 访问临时直连端口会被直接断开）</p>
@@ -106,22 +109,45 @@
 
     <section class="panel" id="tab-client">
       <div class="card" style="margin-bottom:16px">
-        <h3 class="card-title">NAS 客户端同步状态</h3>
+        <h3 class="card-title">我的 NAS 客户端同步状态</h3>
         <div class="kv-grid" id="clientStatusGrid"></div>
       </div>
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">绿联 / 群晖 / 飞牛 NAS 端 docker-compose.yml 模板</h3>
-          <button class="btn btn-sm" id="copyComposeBtn">复制模板</button>
+          <h3 class="card-title">我的专属 docker-compose.yml（直接复制到绿联 / 群晖 / 飞牛 NAS 启动）</h3>
+          <button class="btn btn-sm" id="copyComposeBtn">复制配置</button>
         </div>
         <pre class="codebox" id="clientComposeBox"></pre>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-tenants">
+      <div class="section-title">
+        <span>多用户租户管理（每个用户拥有独立账密、独立子域前缀、独立 Token、独立 Navicat 密钥与月流量配额）</span>
+        <button class="btn btn-primary btn-sm" id="addTenantBtn">+ 新建用户</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>用户 ID</th>
+              <th>登录名</th>
+              <th>子域前缀</th>
+              <th>月流量用量 / 配额</th>
+              <th>服务数</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tenantsTableBody"></tbody>
+        </table>
       </div>
     </section>
 
     <section class="panel" id="tab-security">
       <div class="grid">
         <div class="card">
-          <h3 class="card-title">修改管理员密码</h3>
+          <h3 class="card-title">修改登录密码</h3>
           <div class="field" style="margin:12px 0">
             <label>新密码（至少 8 位）</label>
             <input id="newAdminPass" type="password">
@@ -161,7 +187,7 @@
 
         <div class="card">
           <h3 class="card-title">会话管理</h3>
-          <p class="card-desc">踢出所有已登录浏览器设备的免登 Cookie，需重新输入账密。</p>
+          <p class="card-desc">踢出我账号在所有已登录浏览器设备的免登 Cookie，需重新输入账密。</p>
           <button class="btn btn-danger btn-sm" style="margin-top:14px" id="revokeSessionsBtn">注销全部设备会话</button>
         </div>
       </div>
@@ -179,11 +205,11 @@
           <div class="field"><label>分类</label><input id="webCategory" placeholder="如：观影入口"></div>
         </div>
         <div class="form-row">
-          <div class="field"><label>子域名</label><input id="webSubdomain" placeholder="如：seerr" required></div>
+          <div class="field"><label>子域名（系统自动加你的前缀）</label><input id="webSubdomain" placeholder="如：nas" required></div>
           <div class="field"><label>启动路径（可选）</label><input id="webPath" placeholder="如：/xxl-job-admin"></div>
         </div>
         <div class="form-row">
-          <div class="field"><label>内网目标 IP / 主机</label><input id="webTargetHost" placeholder="192.168.31.2" required></div>
+          <div class="field"><label>内网目标 IP / 主机</label><input id="webTargetHost" placeholder="192.168.1.10" required></div>
           <div class="field"><label>内网端口</label><input id="webTargetPort" type="number" min="1" max="65535" required></div>
         </div>
         <div class="form-row">
@@ -191,7 +217,7 @@
             <label>内网协议</label>
             <select id="webTargetScheme"><option value="http">HTTP</option><option value="https">HTTPS</option></select>
           </div>
-          <div class="field"><label>自定义 Host 头（接 Lucky 可填）</label><input id="webHostHeader" placeholder="如：nas.hhdks.com"></div>
+          <div class="field"><label>自定义 Host 头（接 Lucky 可填）</label><input id="webHostHeader" placeholder="如：nas.local"></div>
         </div>
         <div class="field"><label>备注说明</label><input id="webDesc"></div>
         <div class="checkbox-row">
@@ -217,7 +243,7 @@
           <div class="field"><label>备注说明</label><input id="tcpDesc" placeholder="如：开发库"></div>
         </div>
         <div class="form-row">
-          <div class="field"><label>内网目标 IP</label><input id="tcpTargetHost" placeholder="192.168.31.2" required></div>
+          <div class="field"><label>内网目标 IP</label><input id="tcpTargetHost" placeholder="192.168.1.10" required></div>
           <div class="field"><label>内网端口</label><input id="tcpTargetPort" type="number" min="1" max="65535" required></div>
         </div>
         <div class="form-row">
@@ -233,6 +259,41 @@
           <button type="submit" class="btn btn-primary">保存并生效</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Create Tenant Modal -->
+  <div class="modal-backdrop" id="tenantModal">
+    <div class="modal">
+      <h3>新建租户 / 用户</h3>
+      <form id="tenantForm">
+        <div class="form-row">
+          <div class="field"><label>用户 ID（小写字母/数字）</label><input id="tenID" placeholder="如：zhangsan" required></div>
+          <div class="field"><label>登录用户名</label><input id="tenUser" placeholder="默认同用户 ID"></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>初始密码（至少 8 位）</label><input id="tenPass" type="password" required></div>
+          <div class="field"><label>月流量配额 (GiB，0 为不限)</label><input id="tenQuota" type="number" min="0" step="1" value="30"></div>
+        </div>
+        <div class="field"><label>子域前缀（留空默认 &lt;用户ID&gt;-）</label><input id="tenPrefix" placeholder="如：zhangsan-"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn" onclick="closeModal('tenantModal')">取消</button>
+          <button type="submit" class="btn btn-primary">创建并生成密钥</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Tenant Onboarding Result Modal -->
+  <div class="modal-backdrop" id="onboardModal">
+    <div class="modal">
+      <h3>用户创建成功 · 发给对方的接入信息</h3>
+      <p class="card-desc">对方无需购买服务器，直接把下面的配置放到自己 NAS 上启动即可（只同步他自己的服务，与你的数据完全隔离）。</p>
+      <pre class="codebox" id="onboardText"></pre>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="copyOnboardBtn">复制全部</button>
+        <button type="button" class="btn btn-primary" onclick="closeModal('onboardModal')">完成</button>
+      </div>
     </div>
   </div>
 

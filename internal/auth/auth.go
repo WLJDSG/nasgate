@@ -15,18 +15,23 @@ import (
 const CookieName = "nasgate_session"
 const SessionTTL = 14 * 24 * time.Hour
 
-type sessionPayload struct {
-	User string `json:"u"`
-	Gen  int64  `json:"g"`
-	Exp  int64  `json:"e"`
+// SessionInfo holds verified session claims.
+type SessionInfo struct {
+	TenantID string `json:"t"`
+	User     string `json:"u"`
+	Role     string `json:"r"`
+	Gen      int64  `json:"g"`
+	Exp      int64  `json:"e"`
 }
 
-// SignSession creates a signed session token bound to user and session generation.
-func SignSession(secret, user string, gen int64, now time.Time) string {
-	p := sessionPayload{
-		User: user,
-		Gen:  gen,
-		Exp:  now.Add(SessionTTL).Unix(),
+// SignSession creates a signed session token bound to tenant, user, role, and generation.
+func SignSession(secret, tenantID, user, role string, gen int64, now time.Time) string {
+	p := SessionInfo{
+		TenantID: tenantID,
+		User:     user,
+		Role:     role,
+		Gen:      gen,
+		Exp:      now.Add(SessionTTL).Unix(),
 	}
 	b, _ := json.Marshal(p)
 	enc := base64.RawURLEncoding.EncodeToString(b)
@@ -34,29 +39,31 @@ func SignSession(secret, user string, gen int64, now time.Time) string {
 	return enc + "." + sig
 }
 
-// VerifySession validates signature, expiry, and session generation.
-func VerifySession(secret, token string, expectedGen int64, now time.Time) (string, bool) {
+// VerifySession validates signature and expiry, returning session claims.
+// Callers must still verify claims.Gen == tenant.SessionGen and tenant access rules.
+func VerifySession(secret, token string, now time.Time) (SessionInfo, bool) {
+	var zero SessionInfo
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return "", false
+		return zero, false
 	}
 	enc, sig := parts[0], parts[1]
 	expectedSig := computeMAC(secret, enc)
 	if !hmac.Equal([]byte(sig), []byte(expectedSig)) {
-		return "", false
+		return zero, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
-		return "", false
+		return zero, false
 	}
-	var p sessionPayload
+	var p SessionInfo
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return "", false
+		return zero, false
 	}
-	if p.Gen != expectedGen || now.Unix() > p.Exp || p.User == "" {
-		return "", false
+	if now.Unix() > p.Exp || p.User == "" || p.TenantID == "" {
+		return zero, false
 	}
-	return p.User, true
+	return p, true
 }
 
 func computeMAC(secret, msg string) string {
@@ -123,11 +130,25 @@ func ClearSessionCookie(w http.ResponseWriter, baseDomain string, secure bool) {
 	http.SetCookie(w, c)
 }
 
-// ForwardAuthHandler handles Caddy forward_auth requests at /_nasgate/auth.
-func ForwardAuthHandler(secret string, gen int64, adminSub, baseDomain string) http.HandlerFunc {
+// TenantAuthLookup returns cookie secret, session generation, active status, and quota exceeded status for a tenant.
+type TenantAuthLookup func(tenantID string) (secret string, gen int64, active bool, quotaExceeded bool)
+
+// ForwardAuthHandler handles Caddy forward_auth requests at /_nasgate/auth?tenant=<id>.
+func ForwardAuthHandler(lookup TenantAuthLookup, adminSub, baseDomain string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		tenantID := strings.TrimSpace(r.URL.Query().Get("tenant"))
+		if tenantID == "" {
+			tenantID = "owner"
+		}
+		secret, gen, active, quotaExceeded := lookup(tenantID)
+		if !active || quotaExceeded {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>访问已暂停</title><body style="font-family:sans-serif;background:#0f1419;color:#e6edf3;display:grid;place-items:center;min-height:100vh;margin:0"><div style="max-width:420px;padding:28px;border:1px solid #2a3744;border-radius:12px;background:#182028"><h2>服务暂不可用</h2><p style="color:#8b9bb0">该用户已停用或本月流量配额已用尽，次月 1 号将自动恢复。</p></div></body></html>`))
+			return
+		}
 		if c, err := r.Cookie(CookieName); err == nil {
-			if _, ok := VerifySession(secret, c.Value, gen, time.Now()); ok {
+			if info, ok := VerifySession(secret, c.Value, time.Now()); ok && info.TenantID == tenantID && info.Gen == gen {
 				w.WriteHeader(http.StatusOK)
 				return
 			}

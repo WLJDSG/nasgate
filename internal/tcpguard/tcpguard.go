@@ -10,18 +10,25 @@ import (
 	"time"
 
 	"nasgate/internal/config"
+	"nasgate/internal/quota"
 )
 
-type listenerEntry struct {
-	publicPort   int
+type targetSpec struct {
+	tenantID     string
 	vpsLocalPort int
-	ln           net.Listener
+}
+
+type listenerEntry struct {
+	publicPort int
+	spec       targetSpec
+	ln         net.Listener
 }
 
 // Manager maintains public TCP listeners that allow connections ONLY from non-expired
-// IP addresses in config.IPAllowlist, forwarding them to 127.0.0.1:<vps_local_port>.
+// IP addresses in the owning tenant's IPAllowlist, forwarding them to 127.0.0.1:<vps_local_port>.
 type Manager struct {
 	store    *config.Store
+	tracker  *quota.Tracker
 	bindHost string
 
 	mu        sync.Mutex
@@ -29,13 +36,14 @@ type Manager struct {
 	stopCh    chan struct{}
 }
 
-// New creates a new tcpguard Manager. bindHost is typically "0.0.0.0" (or "127.0.0.1" in tests).
-func New(store *config.Store, bindHost string) *Manager {
+// New creates a new multi-tenant tcpguard Manager.
+func New(store *config.Store, tracker *quota.Tracker, bindHost string) *Manager {
 	if bindHost == "" {
 		bindHost = "0.0.0.0"
 	}
 	return &Manager{
 		store:     store,
+		tracker:   tracker,
 		bindHost:  bindHost,
 		listeners: make(map[int]*listenerEntry),
 		stopCh:    make(chan struct{}),
@@ -70,13 +78,18 @@ func (m *Manager) Stop() {
 	}
 }
 
-// Reconcile synchronizes listeners with current Store TCP services.
+// Reconcile synchronizes listeners with all enabled tenants' TCP services.
 func (m *Manager) Reconcile() {
 	c := m.store.Snapshot()
-	want := make(map[int]int) // publicPort -> vpsLocalPort
-	for _, svc := range c.TCPServices {
-		if svc.Enabled && svc.AllowDirectIP && svc.PublicPort > 0 && svc.VPSLocalPort > 0 {
-			want[svc.PublicPort] = svc.VPSLocalPort
+	want := make(map[int]targetSpec)
+	for _, ten := range c.Tenants {
+		if !ten.Enabled {
+			continue
+		}
+		for _, svc := range ten.TCPServices {
+			if svc.Enabled && svc.AllowDirectIP && svc.PublicPort > 0 && svc.VPSLocalPort > 0 {
+				want[svc.PublicPort] = targetSpec{tenantID: ten.ID, vpsLocalPort: svc.VPSLocalPort}
+			}
 		}
 	}
 
@@ -84,14 +97,14 @@ func (m *Manager) Reconcile() {
 	defer m.mu.Unlock()
 
 	for port, entry := range m.listeners {
-		targetPort, ok := want[port]
-		if !ok || targetPort != entry.vpsLocalPort {
+		spec, ok := want[port]
+		if !ok || spec != entry.spec {
 			_ = entry.ln.Close()
 			delete(m.listeners, port)
 		}
 	}
 
-	for pubPort, vpsPort := range want {
+	for pubPort, spec := range want {
 		if _, exists := m.listeners[pubPort]; exists {
 			continue
 		}
@@ -102,13 +115,13 @@ func (m *Manager) Reconcile() {
 			continue
 		}
 		entry := &listenerEntry{
-			publicPort:   pubPort,
-			vpsLocalPort: vpsPort,
-			ln:           ln,
+			publicPort: pubPort,
+			spec:       spec,
+			ln:         ln,
 		}
 		m.listeners[pubPort] = entry
 		go m.serve(entry)
-		log.Printf("[tcpguard] IP-guarded listener %s -> 127.0.0.1:%d", addr, vpsPort)
+		log.Printf("[tcpguard] IP-guarded listener %s -> tenant=%s 127.0.0.1:%d", addr, spec.tenantID, spec.vpsLocalPort)
 	}
 }
 
@@ -119,15 +132,15 @@ func (m *Manager) serve(entry *listenerEntry) {
 			return
 		}
 		remoteIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-		if !m.IsIPAllowed(remoteIP, time.Now()) {
+		if !m.IsIPAllowed(entry.spec.tenantID, remoteIP, time.Now()) {
 			_ = conn.Close()
 			continue
 		}
-		go m.proxy(conn, entry.vpsLocalPort)
+		go m.proxy(conn, entry.spec.tenantID, entry.spec.vpsLocalPort)
 	}
 }
 
-func (m *Manager) proxy(client net.Conn, vpsLocalPort int) {
+func (m *Manager) proxy(client net.Conn, tenantID string, vpsLocalPort int) {
 	defer client.Close()
 	dest, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", vpsLocalPort), 10*time.Second)
 	if err != nil {
@@ -146,7 +159,7 @@ func (m *Manager) proxy(client net.Conn, vpsLocalPort int) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(client, dest)
+		m.copyMetered(client, dest, tenantID)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -154,14 +167,43 @@ func (m *Manager) proxy(client net.Conn, vpsLocalPort int) {
 	wg.Wait()
 }
 
-// IsIPAllowed checks whether ip matches a non-expired entry in config.IPAllowlist.
-func (m *Manager) IsIPAllowed(ip string, now time.Time) bool {
+func (m *Manager) copyMetered(dst io.Writer, src io.Reader, tenantID string) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if m.tracker != nil {
+				m.tracker.Add(tenantID, int64(n))
+				if m.tracker.IsExceeded(tenantID) {
+					return
+				}
+			}
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// IsIPAllowed checks whether ip matches a non-expired entry in the given tenant's allowlist
+// and verifies the tenant is enabled and within monthly quota.
+func (m *Manager) IsIPAllowed(tenantID, ip string, now time.Time) bool {
 	ip = normalizeIP(ip)
 	if ip == "" {
 		return false
 	}
+	if m.tracker != nil && m.tracker.IsExceeded(tenantID) {
+		return false
+	}
 	c := m.store.Snapshot()
-	for _, entry := range c.IPAllowlist {
+	ten, _ := c.FindTenantByID(tenantID)
+	if ten == nil || !ten.Enabled {
+		return false
+	}
+	for _, entry := range ten.IPAllowlist {
 		if normalizeIP(entry.IP) != ip {
 			continue
 		}
@@ -180,30 +222,38 @@ func (m *Manager) cleanupExpired() {
 	now := time.Now()
 	c := m.store.Snapshot()
 	hasExpired := false
-	for _, entry := range c.IPAllowlist {
-		if entry.ExpiresAt != "" {
-			if exp, err := time.Parse(time.RFC3339, entry.ExpiresAt); err == nil && !now.Before(exp) {
-				hasExpired = true
-				break
+	for _, ten := range c.Tenants {
+		for _, entry := range ten.IPAllowlist {
+			if entry.ExpiresAt != "" {
+				if exp, err := time.Parse(time.RFC3339, entry.ExpiresAt); err == nil && !now.Before(exp) {
+					hasExpired = true
+					break
+				}
 			}
+		}
+		if hasExpired {
+			break
 		}
 	}
 	if !hasExpired {
 		return
 	}
 	_, _ = m.store.Update(func(cfg *config.Config) error {
-		kept := make([]config.IPAllowEntry, 0, len(cfg.IPAllowlist))
-		for _, entry := range cfg.IPAllowlist {
-			if entry.ExpiresAt == "" {
-				kept = append(kept, entry)
-				continue
+		for i := range cfg.Tenants {
+			ten := &cfg.Tenants[i]
+			kept := make([]config.IPAllowEntry, 0, len(ten.IPAllowlist))
+			for _, entry := range ten.IPAllowlist {
+				if entry.ExpiresAt == "" {
+					kept = append(kept, entry)
+					continue
+				}
+				exp, err := time.Parse(time.RFC3339, entry.ExpiresAt)
+				if err == nil && now.Before(exp) {
+					kept = append(kept, entry)
+				}
 			}
-			exp, err := time.Parse(time.RFC3339, entry.ExpiresAt)
-			if err == nil && now.Before(exp) {
-				kept = append(kept, entry)
-			}
+			ten.IPAllowlist = kept
 		}
-		cfg.IPAllowlist = kept
 		return nil
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"nasgate/internal/client"
 	"nasgate/internal/config"
 	"nasgate/internal/frp"
+	"nasgate/internal/quota"
 	"nasgate/internal/server"
 	"nasgate/internal/sshtunnel"
 	"nasgate/internal/tcpguard"
@@ -45,16 +46,21 @@ func runServer(dataDir string) {
 		log.Fatalf("init config: %v", err)
 	}
 
-	// Ensure Ed25519 client keypair exists for Navicat SSH tunnel
-	pubKey, err := sshtunnel.EnsureClientKeypair(dataDir, false)
-	if err != nil {
-		log.Fatalf("init navicat ssh keypair: %v", err)
-	}
-	if store.Snapshot().SSHTunnelPublicKey == "" {
-		_, _ = store.Update(func(c *config.Config) error {
-			c.SSHTunnelPublicKey = pubKey
-			return nil
-		})
+	// Ensure Ed25519 client keypair exists for every tenant
+	for _, t := range store.Snapshot().Tenants {
+		pubKey, err := sshtunnel.EnsureTenantKeypair(dataDir, t.ID, false)
+		if err != nil {
+			log.Fatalf("init ssh keypair for tenant %s: %v", t.ID, err)
+		}
+		if t.SSHTunnelPublicKey == "" {
+			tid := t.ID
+			_, _ = store.Update(func(c *config.Config) error {
+				if ten, _ := c.FindTenantByID(tid); ten != nil {
+					ten.SSHTunnelPublicKey = pubKey
+				}
+				return nil
+			})
+		}
 	}
 
 	cfg := store.Snapshot()
@@ -62,14 +68,52 @@ func runServer(dataDir string) {
 		log.Fatalf("BASE_DOMAIN is required in MODE=server")
 	}
 
-	// 1. Start frps (proxyBindAddr strictly 127.0.0.1)
+	adminPort := 18090
+	meterPort := 18091
+
+	// 1. Start per-tenant monthly traffic quota tracker
+	tracker := quota.New(store)
+	tracker.Start()
+
+	// 2. Initialize Caddy manager, TCP guard, and HTTP app
+	caddyEnabled := !strings.EqualFold(strings.TrimSpace(os.Getenv("CADDY_ENABLED")), "false")
+	caddyMgr := caddy.New(store, adminPort, meterPort, caddyEnabled)
+	guardMgr := tcpguard.New(store, tracker, "0.0.0.0")
+	app := server.New(store, tracker, caddyMgr, guardMgr)
+
+	// 3. Start control-plane HTTP server & metering proxy BEFORE frps/caddy
+	httpSrv := &http.Server{
+		Addr:              fmt.Sprintf("127.0.0.1:%d", adminPort),
+		Handler:           app.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	meterSrv := &http.Server{
+		Addr:              fmt.Sprintf("127.0.0.1:%d", meterPort),
+		Handler:           app.MeteringProxyHandler(cfg.FRPVhostHTTPPort),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		log.Printf("[server] NasGate control plane listening on http://127.0.0.1:%d (domain: https://%s.%s)", adminPort, cfg.AdminSubdomain, cfg.BaseDomain)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("http server error: %v", err)
+		}
+	}()
+	go func() {
+		log.Printf("[server] NasGate metering proxy listening on http://127.0.0.1:%d -> 127.0.0.1:%d", meterPort, cfg.FRPVhostHTTPPort)
+		if err := meterSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("metering proxy error: %v", err)
+		}
+	}()
+	time.Sleep(150 * time.Millisecond)
+
+	// 4. Start frps (proxyBindAddr strictly 127.0.0.1, HTTP plugin enforcing tenant isolation)
 	frpsMgr := &frp.ServerManager{}
-	if err := frpsMgr.Start(cfg); err != nil {
+	if err := frpsMgr.Start(cfg, adminPort); err != nil {
 		log.Fatalf("start frps: %v", err)
 	}
 
-	// 2. Start zero-shell SSH tunnel gateway for Navicat/DataGrip
-	sshSrv, err := sshtunnel.New(store, fmt.Sprintf(":%d", cfg.SSHTunnelPort))
+	// 5. Start multi-tenant zero-shell SSH tunnel gateway for Navicat/DataGrip
+	sshSrv, err := sshtunnel.New(store, tracker, fmt.Sprintf(":%d", cfg.SSHTunnelPort))
 	if err != nil {
 		log.Fatalf("init ssh tunnel: %v", err)
 	}
@@ -77,41 +121,25 @@ func runServer(dataDir string) {
 		log.Fatalf("start ssh tunnel: %v", err)
 	}
 
-	// 3. Start IP-allowlisted direct TCP guard
-	guardMgr := tcpguard.New(store, "0.0.0.0")
+	// 6. Start IP-allowlisted direct TCP guard
 	guardMgr.Start()
 
-	// 4. Start embedded Caddy
-	caddyEnabled := !strings.EqualFold(strings.TrimSpace(os.Getenv("CADDY_ENABLED")), "false")
-	adminPort := 18090
-	caddyMgr := caddy.New(store, adminPort, caddyEnabled)
+	// 7. Start embedded Caddy
 	if err := caddyMgr.Start(); err != nil {
 		log.Fatalf("start caddy: %v", err)
 	}
-
-	// 5. Start Admin Portal & Client Sync API on loopback 127.0.0.1:18090
-	app := server.New(store, caddyMgr, guardMgr)
-	httpSrv := &http.Server{
-		Addr:              fmt.Sprintf("127.0.0.1:%d", adminPort),
-		Handler:           app.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	go func() {
-		log.Printf("[server] NasGate portal listening on http://127.0.0.1:%d (domain: https://%s.%s)", adminPort, cfg.AdminSubdomain, cfg.BaseDomain)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http server error: %v", err)
-		}
-	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	log.Printf("[server] shutting down...")
-	_ = httpSrv.Close()
 	caddyMgr.Stop()
 	guardMgr.Stop()
 	_ = sshSrv.Close()
 	frpsMgr.Stop()
+	_ = meterSrv.Close()
+	_ = httpSrv.Close()
+	tracker.Stop()
 }
 
 func runClient(dataDir string) {

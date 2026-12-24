@@ -1,4 +1,5 @@
 let state = null;
+let tenantsCache = [];
 
 function toast(msg) {
   const el = document.getElementById("toast");
@@ -12,6 +13,10 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
+}
+
+function fmtGiB(bytes) {
+  return (Number(bytes || 0) / 1073741824).toFixed(2);
 }
 
 async function api(url, opts = {}) {
@@ -31,13 +36,39 @@ async function api(url, opts = {}) {
 function openModal(id) { document.getElementById(id).classList.add("show"); }
 function closeModal(id) { document.getElementById(id).classList.remove("show"); }
 
+function fullSub(s) {
+  return (state.subdomain_prefix || "") + (s.subdomain || "");
+}
+
 async function loadState() {
   state = await api("/api/state");
   renderAll();
+  if (state.role === "admin") {
+    await loadTenants();
+  }
+}
+
+async function loadTenants() {
+  try {
+    const data = await api("/api/admin/tenants");
+    tenantsCache = data.tenants || [];
+    renderTenants();
+  } catch (e) {}
 }
 
 function renderAll() {
   document.getElementById("subtitle").textContent = `*.${state.base_domain} · 配置版本 v${state.version}`;
+  document.getElementById("userBadge").textContent = `${state.admin_user} (${state.role === "admin" ? "管理员" : "普通用户"})`;
+  const usedGiB = fmtGiB(state.used_bytes);
+  const qBadge = document.getElementById("quotaBadge");
+  if (state.quota_gib > 0) {
+    qBadge.className = state.quota_exceeded ? "badge danger" : "badge";
+    qBadge.textContent = `本月流量 ${usedGiB} / ${state.quota_gib} GiB`;
+  } else {
+    qBadge.className = "badge ok";
+    qBadge.textContent = `本月已用 ${usedGiB} GiB (不限)`;
+  }
+
   const badge = document.getElementById("nasBadge");
   if (state.client_status.online) {
     badge.className = "badge ok";
@@ -46,6 +77,8 @@ function renderAll() {
     badge.className = "badge warn";
     badge.innerHTML = `<span class="dot"></span><span>等待 NAS 连接</span>`;
   }
+
+  document.getElementById("tenantsTabBtn").style.display = state.role === "admin" ? "inline-flex" : "none";
 
   renderPortal();
   renderWebTable();
@@ -70,13 +103,14 @@ function renderPortal() {
   for (const cat of cats) {
     html += `<div class="section-title"><span>${esc(cat)}</span></div><div class="grid">`;
     for (const s of groups[cat]) {
-      const url = `https://${s.subdomain}.${state.base_domain}${s.path || ""}`;
+      const sub = fullSub(s);
+      const url = `https://${sub}.${state.base_domain}${s.path || ""}`;
       const badge = s.require_auth
         ? `<span class="badge ok">统一登录</span>`
         : `<span class="badge warn">App 直通</span>`;
       html += `<a class="card" href="${esc(url)}" target="_blank" rel="noopener">
         <div class="card-head"><h3 class="card-title">${esc(s.name)}</h3>${badge}</div>
-        <div class="card-sub">${esc(s.subdomain)}.${esc(state.base_domain)}${esc(s.path || "")}</div>
+        <div class="card-sub">${esc(sub)}.${esc(state.base_domain)}${esc(s.path || "")}</div>
         ${s.description ? `<p class="card-desc">${esc(s.description)}</p>` : ""}
       </a>`;
     }
@@ -100,10 +134,11 @@ function renderPortal() {
 function renderWebTable() {
   const tbody = document.getElementById("webTableBody");
   tbody.innerHTML = (state.web_services || []).map(s => {
+    const sub = fullSub(s);
     const target = `${s.target_scheme || "http"}://${s.target_host}:${s.target_port}` + (s.host_header ? ` (Host: ${s.host_header})` : "");
     return `<tr>
       <td><strong>${esc(s.name)}</strong><br><small style="color:var(--muted)">${esc(s.category || "")}</small></td>
-      <td><a style="color:#60a5fa" href="https://${esc(s.subdomain)}.${esc(state.base_domain)}${esc(s.path || "")}" target="_blank">${esc(s.subdomain)}.${esc(state.base_domain)}</a></td>
+      <td><a style="color:#60a5fa" href="https://${esc(sub)}.${esc(state.base_domain)}${esc(s.path || "")}" target="_blank">${esc(sub)}.${esc(state.base_domain)}</a></td>
       <td><code>${esc(target)}</code></td>
       <td><button class="toggle ${s.enabled ? "on" : ""}" onclick="toggleWebEnabled('${esc(s.id)}')">${s.enabled ? "已启用" : "已停用"}</button></td>
       <td><button class="toggle ${s.require_auth ? "auth" : ""}" onclick="toggleWebAuth('${esc(s.id)}')">${s.require_auth ? "统一登录" : "App直通"}</button></td>
@@ -112,7 +147,7 @@ function renderWebTable() {
         <button class="btn btn-danger btn-sm" onclick="deleteWeb('${esc(s.id)}')">删除</button>
       </td>
     </tr>`;
-  }).join("");
+  }).join("") || `<tr><td colspan="6" style="color:var(--muted)">尚未添加 Web 服务，点击右上角「+ 添加 Web 服务」。</td></tr>`;
 }
 
 async function toggleWebEnabled(id) {
@@ -167,7 +202,7 @@ function renderTCP() {
   document.getElementById("sshInfoGrid").innerHTML = `
     <div class="kv"><small>SSH 主机</small><strong>${esc(state.frp_public_addr)}</strong></div>
     <div class="kv"><small>SSH 端口</small><strong>${state.ssh_tunnel_port}</strong></div>
-    <div class="kv"><small>SSH 用户名</small><strong>${esc(state.ssh_tunnel_user)}</strong></div>
+    <div class="kv"><small>SSH 用户名（专属）</small><strong>${esc(state.ssh_tunnel_user)}</strong></div>
     <div class="kv"><small>认证方式</small><strong>${state.ssh_has_key ? "Ed25519 私钥" : "未生成"}${state.ssh_has_pass ? " + 密码" : ""}</strong></div>
   `;
   document.getElementById("tcpTableBody").innerHTML = (state.tcp_services || []).map(t => `<tr>
@@ -180,7 +215,7 @@ function renderTCP() {
       <button class="btn btn-sm" onclick="editTCP('${esc(t.id)}')">编辑</button>
       <button class="btn btn-danger btn-sm" onclick="deleteTCP('${esc(t.id)}')">删除</button>
     </td>
-  </tr>`).join("");
+  </tr>`).join("") || `<tr><td colspan="6" style="color:var(--muted)">尚未添加 TCP / 数据库服务。</td></tr>`;
 
   document.getElementById("yourIP").textContent = state.your_ip || "-";
   const allowRows = (state.ip_allowlist || []).map(e => `<tr>
@@ -251,8 +286,95 @@ function renderClient() {
     environment:
       - MODE=client
       - SERVER_URL=https://${state.admin_subdomain}.${state.base_domain}
-      - TUNNEL_TOKEN=在此填入服务端_TUNNEL_TOKEN`;
+      - TUNNEL_TOKEN=${state.tunnel_token}`;
   document.getElementById("clientComposeBox").textContent = compose;
+}
+
+function renderTenants() {
+  const tbody = document.getElementById("tenantsTableBody");
+  if (!tbody) return;
+  tbody.innerHTML = tenantsCache.map(t => {
+    const quotaText = t.quota_gib > 0 ? `${fmtGiB(t.used_bytes)} / ${t.quota_gib} GiB` : `${fmtGiB(t.used_bytes)} GiB / 不限`;
+    return `<tr>
+      <td><code>${esc(t.id)}</code> ${t.online ? `<span class="badge ok">在线</span>` : ""}</td>
+      <td>${esc(t.username)} ${t.role === "admin" ? `<span class="badge ok">管理员</span>` : ""}</td>
+      <td><code>${esc(t.subdomain_prefix || "(无前缀)")}</code></td>
+      <td>${quotaText} ${t.quota_exceeded ? `<span class="badge danger">已限流</span>` : ""}</td>
+      <td>Web ${t.web_count} / TCP ${t.tcp_count}</td>
+      <td>${t.id === "owner" ? `<span class="badge ok">主账号</span>` : `<button class="toggle ${t.enabled ? "on" : ""}" onclick="toggleTenant('${esc(t.id)}', ${!t.enabled})">${t.enabled ? "已启用" : "已停用"}</button>`}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-sm" onclick="editTenantQuota('${esc(t.id)}', ${t.quota_gib})">配额</button>
+        <button class="btn btn-sm" onclick="resetTenantQuota('${esc(t.id)}')">清零</button>
+        <button class="btn btn-sm" onclick="showTenantCompose('${esc(t.id)}')">接入配置</button>
+        ${t.id === "owner" ? "" : `<button class="btn btn-danger btn-sm" onclick="deleteTenant('${esc(t.id)}')">删除</button>`}
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+async function toggleTenant(id, enabled) {
+  await api(`/api/admin/tenants/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify({ enabled })
+  });
+  toast(enabled ? "已启用用户" : "已停用用户");
+  await loadTenants();
+}
+
+async function editTenantQuota(id, cur) {
+  const val = prompt(`设置用户 ${id} 的月流量配额 (GiB，0 为不限)：`, String(cur));
+  if (val === null) return;
+  const num = Number(val);
+  if (isNaN(num) || num < 0) return alert("请输入大于等于 0 的数字");
+  await api(`/api/admin/tenants/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify({ quota_gib: num })
+  });
+  toast("配额已更新");
+  await loadTenants();
+  if (id === state.tenant_id) await loadState();
+}
+
+async function resetTenantQuota(id) {
+  if (!confirm(`确定将用户 "${id}" 的本月已用流量清零？`)) return;
+  await api(`/api/admin/tenants/${encodeURIComponent(id)}/reset-quota`, { method: "POST" });
+  toast("本月流量已清零");
+  await loadTenants();
+  if (id === state.tenant_id) await loadState();
+}
+
+function showTenantCompose(id) {
+  const t = tenantsCache.find(x => x.id === id);
+  if (!t) return;
+  const serverURL = `https://${state.admin_subdomain}.${state.base_domain}`;
+  const text = `管理台地址：${serverURL}
+登录用户名：${t.username}
+子域前缀：${t.subdomain_prefix || "(无)"}
+SSH 用户名：${t.ssh_tunnel_user}
+月流量配额：${t.quota_gib > 0 ? t.quota_gib + " GiB" : "不限"}
+
+# NAS 端 docker-compose.yml
+services:
+  nasgate-client:
+    image: ghcr.io/wljdsg/nasgate:latest
+    container_name: nasgate-client
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    environment:
+      - MODE=client
+      - SERVER_URL=${serverURL}
+      - TUNNEL_TOKEN=${t.tunnel_token}`;
+  document.getElementById("onboardText").textContent = text;
+  openModal("onboardModal");
+}
+
+async function deleteTenant(id) {
+  if (!confirm(`确定删除用户 "${id}" 及其所有服务配置和 SSH 密钥？`)) return;
+  await api(`/api/admin/tenants/${encodeURIComponent(id)}`, { method: "DELETE" });
+  toast("已删除用户");
+  await loadTenants();
 }
 
 function renderSecurity() {
@@ -311,9 +433,7 @@ document.getElementById("webForm").addEventListener("submit", async (e) => {
     closeModal("webModal");
     toast("已保存，Caddy 与 NAS 将自动同步");
     await loadState();
-  } catch (err) {
-    alert(err.message);
-  }
+  } catch (err) { alert(err.message); }
 });
 
 document.getElementById("addTCPBtn").addEventListener("click", () => {
@@ -347,9 +467,55 @@ document.getElementById("tcpForm").addEventListener("submit", async (e) => {
     closeModal("tcpModal");
     toast("已保存 TCP 隧道");
     await loadState();
-  } catch (err) {
-    alert(err.message);
-  }
+  } catch (err) { alert(err.message); }
+});
+
+document.getElementById("addTenantBtn").addEventListener("click", () => {
+  document.getElementById("tenantForm").reset();
+  document.getElementById("tenQuota").value = "30";
+  openModal("tenantModal");
+});
+
+document.getElementById("tenantForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    id: document.getElementById("tenID").value.trim().toLowerCase(),
+    username: document.getElementById("tenUser").value.trim(),
+    password: document.getElementById("tenPass").value,
+    quota_gib: Number(document.getElementById("tenQuota").value || 0),
+    subdomain_prefix: document.getElementById("tenPrefix").value.trim().toLowerCase()
+  };
+  try {
+    const res = await api("/api/admin/tenants", { method: "POST", body: JSON.stringify(payload) });
+    closeModal("tenantModal");
+    await loadTenants();
+    const text = `管理台地址：${res.server_url}
+登录用户名：${res.username}
+初始密码：${payload.password}
+子域前缀：${res.prefix}
+月流量配额：${res.quota_gib > 0 ? res.quota_gib + " GiB" : "不限"}
+
+# NAS 端 docker-compose.yml
+services:
+  nasgate-client:
+    image: ghcr.io/wljdsg/nasgate:latest
+    container_name: nasgate-client
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    environment:
+      - MODE=client
+      - SERVER_URL=${res.server_url}
+      - TUNNEL_TOKEN=${res.tunnel_token}`;
+    document.getElementById("onboardText").textContent = text;
+    openModal("onboardModal");
+  } catch (err) { alert(err.message); }
+});
+
+document.getElementById("copyOnboardBtn").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(document.getElementById("onboardText").textContent);
+  toast("已复制接入信息");
 });
 
 document.getElementById("allowMeBtn").addEventListener("click", async () => {
@@ -375,7 +541,7 @@ document.getElementById("saveAdminPassBtn").addEventListener("click", async () =
   try {
     await api("/api/security/password", { method: "POST", body: JSON.stringify({ new_password: p }) });
     document.getElementById("newAdminPass").value = "";
-    toast("管理员密码已更新");
+    toast("密码已更新");
   } catch (err) { alert(err.message); }
 });
 

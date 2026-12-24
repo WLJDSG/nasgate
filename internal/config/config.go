@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/hex"
@@ -21,9 +22,18 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var subdomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var (
+	subdomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	tenantIDRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?$`)
+)
 
-// WebService defines a reverse-proxied HTTP/HTTPS service on the NAS.
+const (
+	OwnerTenantID = "owner"
+	RoleAdmin     = "admin"
+	RoleUser      = "user"
+)
+
+// WebService defines a reverse-proxied HTTP/HTTPS service on a tenant's NAS.
 type WebService struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
@@ -60,42 +70,72 @@ type IPAllowEntry struct {
 	ExpiresAt string `json:"expires_at"` // RFC3339
 }
 
+// Tenant represents an isolated user account sharing the NasGate server.
+type Tenant struct {
+	ID                 string         `json:"id"`
+	Role               string         `json:"role"` // "admin" or "user"
+	Username           string         `json:"username"`
+	PasswordHash       string         `json:"password_hash"`
+	TOTPSecret         string         `json:"totp_secret,omitempty"`
+	TOTPEnabled        bool           `json:"totp_enabled"`
+	SessionGen         int64          `json:"session_gen"`
+	SubdomainPrefix    string         `json:"subdomain_prefix"`
+	TunnelToken        string         `json:"tunnel_token"`
+	SSHTunnelUser      string         `json:"ssh_tunnel_user"`
+	SSHTunnelPassHash  string         `json:"ssh_tunnel_pass_hash,omitempty"`
+	SSHTunnelPublicKey string         `json:"ssh_tunnel_public_key,omitempty"`
+	QuotaGiB           float64        `json:"quota_gib"` // 0 = unlimited
+	UsedBytes          int64          `json:"used_bytes"`
+	QuotaMonth         string         `json:"quota_month"` // YYYY-MM
+	Enabled            bool           `json:"enabled"`
+	WebServices        []WebService   `json:"web_services"`
+	TCPServices        []TCPService   `json:"tcp_services"`
+	IPAllowlist        []IPAllowEntry `json:"ip_allowlist"`
+}
+
 // Config is the persistent server state stored at /data/config.json.
 type Config struct {
 	Version int64 `json:"version"`
 
-	BaseDomain       string `json:"base_domain"`
-	AdminSubdomain   string `json:"admin_subdomain"`
-	FRPPublicAddr    string `json:"frp_public_addr"`
-	FRPBindPort      int    `json:"frp_bind_port"`
-	FRPVhostHTTPPort int    `json:"frp_vhost_http_port"`
-	SSHTunnelPort    int    `json:"ssh_tunnel_port"`
-	TunnelToken      string `json:"tunnel_token"`
-	CookieSecret     string `json:"cookie_secret"`
-	SessionGen       int64  `json:"session_gen"`
+	BaseDomain       string   `json:"base_domain"`
+	AdminSubdomain   string   `json:"admin_subdomain"`
+	FRPPublicAddr    string   `json:"frp_public_addr"`
+	FRPBindPort      int      `json:"frp_bind_port"`
+	FRPVhostHTTPPort int      `json:"frp_vhost_http_port"`
+	FRPAuthToken     string   `json:"frp_auth_token"`
+	SSHTunnelPort    int      `json:"ssh_tunnel_port"`
+	CookieSecret     string   `json:"cookie_secret"`
+	Tenants          []Tenant `json:"tenants"`
 
-	AdminUser     string `json:"admin_user"`
-	AdminPassHash string `json:"admin_pass_hash"`
-	TOTPSecret    string `json:"totp_secret,omitempty"`
-	TOTPEnabled   bool   `json:"totp_enabled"`
-
-	SSHTunnelUser      string `json:"ssh_tunnel_user"`
-	SSHTunnelPassHash  string `json:"ssh_tunnel_pass_hash,omitempty"`
-	SSHTunnelPublicKey string `json:"ssh_tunnel_public_key,omitempty"`
-
-	WebServices []WebService   `json:"web_services"`
-	TCPServices []TCPService   `json:"tcp_services"`
-	IPAllowlist []IPAllowEntry `json:"ip_allowlist"`
+	// Legacy v1.0 fields kept solely for automatic one-time migration.
+	TunnelToken        string         `json:"tunnel_token,omitempty"`
+	SessionGen         int64          `json:"session_gen,omitempty"`
+	AdminUser          string         `json:"admin_user,omitempty"`
+	AdminPassHash      string         `json:"admin_pass_hash,omitempty"`
+	TOTPSecret         string         `json:"totp_secret,omitempty"`
+	TOTPEnabled        bool           `json:"totp_enabled,omitempty"`
+	SSHTunnelUser      string         `json:"ssh_tunnel_user,omitempty"`
+	SSHTunnelPassHash  string         `json:"ssh_tunnel_pass_hash,omitempty"`
+	SSHTunnelPublicKey string         `json:"ssh_tunnel_public_key,omitempty"`
+	WebServices        []WebService   `json:"web_services,omitempty"`
+	TCPServices        []TCPService   `json:"tcp_services,omitempty"`
+	IPAllowlist        []IPAllowEntry `json:"ip_allowlist,omitempty"`
 }
 
-// ClientConfig is the subset synced to MODE=client containers.
+// ClientConfig is the tenant-scoped config synced to MODE=client containers.
 type ClientConfig struct {
-	Version       int64        `json:"version"`
-	FRPServerAddr string       `json:"frp_server_addr"`
-	FRPServerPort int          `json:"frp_server_port"`
-	BaseDomain    string       `json:"base_domain"`
-	WebServices   []WebService `json:"web_services"`
-	TCPServices   []TCPService `json:"tcp_services"`
+	Version         int64        `json:"version"`
+	TenantID        string       `json:"tenant_id"`
+	FRPServerAddr   string       `json:"frp_server_addr"`
+	FRPServerPort   int          `json:"frp_server_port"`
+	FRPAuthToken    string       `json:"frp_auth_token"`
+	BaseDomain      string       `json:"base_domain"`
+	SubdomainPrefix string       `json:"subdomain_prefix"`
+	QuotaExceeded   bool         `json:"quota_exceeded"`
+	QuotaGiB        float64      `json:"quota_gib"`
+	UsedBytes       int64        `json:"used_bytes"`
+	WebServices     []WebService `json:"web_services"`
+	TCPServices     []TCPService `json:"tcp_services"`
 }
 
 // SeedFile allows initial population from /data/seed.json on first boot.
@@ -112,7 +152,7 @@ type Store struct {
 	cfg     Config
 }
 
-// LoadOrInit loads config.json or initializes it from seed.json + env vars.
+// LoadOrInit loads config.json (auto-migrating v1.0 single-tenant configs) or initializes a fresh config.
 func LoadOrInit(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir data dir: %w", err)
@@ -128,9 +168,15 @@ func LoadOrInit(dataDir string) (*Store, error) {
 		if err := json.Unmarshal(raw, &c); err != nil {
 			return nil, fmt.Errorf("parse config.json: %w", err)
 		}
+		migrated := migrateLegacyIfNeeded(&c)
 		applyDefaults(&c)
 		applyEnvOverrides(&c)
 		s.cfg = c
+		if migrated {
+			if err := s.saveLocked(); err != nil {
+				return nil, err
+			}
+		}
 		return s, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read config.json: %w", err)
@@ -143,49 +189,127 @@ func LoadOrInit(dataDir string) (*Store, error) {
 		FRPBindPort:      7000,
 		FRPVhostHTTPPort: 18080,
 		SSHTunnelPort:    2222,
-		SessionGen:       1,
-		AdminUser:        "admin",
-		SSHTunnelUser:    "tunnel",
-		WebServices:      []WebService{},
-		TCPServices:      []TCPService{},
-		IPAllowlist:      []IPAllowEntry{},
+		FRPAuthToken:     RandomHex(24),
+		CookieSecret:     RandomHex(32),
+		Tenants:          []Tenant{},
+	}
+
+	owner := Tenant{
+		ID:              OwnerTenantID,
+		Role:            RoleAdmin,
+		Username:        envStr("ADMIN_USER", "admin"),
+		SessionGen:      1,
+		SubdomainPrefix: "",
+		TunnelToken:     envStr("TUNNEL_TOKEN", RandomHex(24)),
+		SSHTunnelUser:   "tunnel",
+		QuotaGiB:        0,
+		QuotaMonth:      CurrentMonth(),
+		Enabled:         true,
+		WebServices:     []WebService{},
+		TCPServices:     []TCPService{},
+		IPAllowlist:     []IPAllowEntry{},
 	}
 
 	seedPath := filepath.Join(dataDir, "seed.json")
 	if raw, err := os.ReadFile(seedPath); err == nil {
 		var seed SeedFile
 		if err := json.Unmarshal(raw, &seed); err == nil {
-			c.WebServices = seed.WebServices
-			c.TCPServices = seed.TCPServices
+			owner.WebServices = seed.WebServices
+			owner.TCPServices = seed.TCPServices
 		}
 	}
 
+	pass := envStr("ADMIN_PASS", "")
+	if pass == "" {
+		pass = RandomHex(12)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, fmt.Errorf("hash admin pass: %w", err)
+	}
+	owner.PasswordHash = string(hash)
+
+	c.Tenants = []Tenant{owner}
 	applyEnvOverrides(&c)
 	applyDefaults(&c)
-
-	if c.TunnelToken == "" {
-		c.TunnelToken = RandomHex(24)
-	}
-	if c.CookieSecret == "" {
-		c.CookieSecret = RandomHex(32)
-	}
-	if c.AdminPassHash == "" {
-		pass := envStr("ADMIN_PASS", "")
-		if pass == "" {
-			pass = RandomHex(12)
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
-		if err != nil {
-			return nil, fmt.Errorf("hash admin pass: %w", err)
-		}
-		c.AdminPassHash = string(hash)
-	}
 
 	s.cfg = c
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// migrateLegacyIfNeeded converts a v1.0 single-tenant config into the v1.1 multi-tenant schema.
+func migrateLegacyIfNeeded(c *Config) bool {
+	if len(c.Tenants) > 0 {
+		if c.FRPAuthToken == "" {
+			c.FRPAuthToken = RandomHex(24)
+			return true
+		}
+		return false
+	}
+	owner := Tenant{
+		ID:                 OwnerTenantID,
+		Role:               RoleAdmin,
+		Username:           c.AdminUser,
+		PasswordHash:       c.AdminPassHash,
+		TOTPSecret:         c.TOTPSecret,
+		TOTPEnabled:        c.TOTPEnabled,
+		SessionGen:         c.SessionGen,
+		SubdomainPrefix:    "",
+		TunnelToken:        c.TunnelToken,
+		SSHTunnelUser:      c.SSHTunnelUser,
+		SSHTunnelPassHash:  c.SSHTunnelPassHash,
+		SSHTunnelPublicKey: c.SSHTunnelPublicKey,
+		QuotaGiB:           0,
+		UsedBytes:          0,
+		QuotaMonth:         CurrentMonth(),
+		Enabled:            true,
+		WebServices:        c.WebServices,
+		TCPServices:        c.TCPServices,
+		IPAllowlist:        c.IPAllowlist,
+	}
+	if owner.Username == "" {
+		owner.Username = envStr("ADMIN_USER", "admin")
+	}
+	if owner.PasswordHash == "" {
+		if p := envStr("ADMIN_PASS", ""); p != "" {
+			if h, err := bcrypt.GenerateFromPassword([]byte(p), bcrypt.DefaultCost); err == nil {
+				owner.PasswordHash = string(h)
+			}
+		}
+	}
+	if owner.TunnelToken == "" {
+		owner.TunnelToken = envStr("TUNNEL_TOKEN", RandomHex(24))
+	}
+	if owner.SSHTunnelUser == "" {
+		owner.SSHTunnelUser = "tunnel"
+	}
+	if owner.SessionGen <= 0 {
+		owner.SessionGen = 1
+	}
+	c.Tenants = []Tenant{owner}
+	if c.FRPAuthToken == "" {
+		c.FRPAuthToken = RandomHex(24)
+	}
+	if c.CookieSecret == "" {
+		c.CookieSecret = RandomHex(32)
+	}
+	// Clear legacy top-level fields so future saves stay clean.
+	c.TunnelToken = ""
+	c.SessionGen = 0
+	c.AdminUser = ""
+	c.AdminPassHash = ""
+	c.TOTPSecret = ""
+	c.TOTPEnabled = false
+	c.SSHTunnelUser = ""
+	c.SSHTunnelPassHash = ""
+	c.SSHTunnelPublicKey = ""
+	c.WebServices = nil
+	c.TCPServices = nil
+	c.IPAllowlist = nil
+	return true
 }
 
 func applyDefaults(c *Config) {
@@ -201,26 +325,50 @@ func applyDefaults(c *Config) {
 	if c.SSHTunnelPort <= 0 {
 		c.SSHTunnelPort = 2222
 	}
-	if c.SessionGen <= 0 {
-		c.SessionGen = 1
+	if c.FRPAuthToken == "" {
+		c.FRPAuthToken = RandomHex(24)
 	}
-	if c.AdminUser == "" {
-		c.AdminUser = "admin"
-	}
-	if c.SSHTunnelUser == "" {
-		c.SSHTunnelUser = "tunnel"
+	if c.CookieSecret == "" {
+		c.CookieSecret = RandomHex(32)
 	}
 	if c.FRPPublicAddr == "" && c.BaseDomain != "" {
 		c.FRPPublicAddr = c.BaseDomain
 	}
-	if c.WebServices == nil {
-		c.WebServices = []WebService{}
+	if c.Tenants == nil {
+		c.Tenants = []Tenant{}
 	}
-	if c.TCPServices == nil {
-		c.TCPServices = []TCPService{}
-	}
-	if c.IPAllowlist == nil {
-		c.IPAllowlist = []IPAllowEntry{}
+	curMonth := CurrentMonth()
+	for i := range c.Tenants {
+		t := &c.Tenants[i]
+		if t.Role == "" {
+			if t.ID == OwnerTenantID {
+				t.Role = RoleAdmin
+			} else {
+				t.Role = RoleUser
+			}
+		}
+		if t.SessionGen <= 0 {
+			t.SessionGen = 1
+		}
+		if t.SSHTunnelUser == "" {
+			if t.ID == OwnerTenantID {
+				t.SSHTunnelUser = "tunnel"
+			} else {
+				t.SSHTunnelUser = t.ID
+			}
+		}
+		if t.QuotaMonth == "" {
+			t.QuotaMonth = curMonth
+		}
+		if t.WebServices == nil {
+			t.WebServices = []WebService{}
+		}
+		if t.TCPServices == nil {
+			t.TCPServices = []TCPService{}
+		}
+		if t.IPAllowlist == nil {
+			t.IPAllowlist = []IPAllowEntry{}
+		}
 	}
 }
 
@@ -243,17 +391,85 @@ func applyEnvOverrides(c *Config) {
 	if v := envInt("SSH_TUNNEL_PORT", 0); v > 0 {
 		c.SSHTunnelPort = v
 	}
-	if v := envStr("TUNNEL_TOKEN", ""); v != "" {
-		c.TunnelToken = strings.TrimSpace(v)
-	}
-	if v := envStr("ADMIN_USER", ""); v != "" {
-		c.AdminUser = strings.TrimSpace(v)
-	}
-	if v := envStr("ADMIN_PASS", ""); v != "" && c.AdminPassHash == "" {
-		if hash, err := bcrypt.GenerateFromPassword([]byte(v), bcrypt.DefaultCost); err == nil {
-			c.AdminPassHash = string(hash)
+	// Apply ADMIN_PASS / TUNNEL_TOKEN env overrides to owner tenant only if empty.
+	for i := range c.Tenants {
+		if c.Tenants[i].ID == OwnerTenantID {
+			if c.Tenants[i].PasswordHash == "" {
+				if p := envStr("ADMIN_PASS", ""); p != "" {
+					if h, err := bcrypt.GenerateFromPassword([]byte(p), bcrypt.DefaultCost); err == nil {
+						c.Tenants[i].PasswordHash = string(h)
+					}
+				}
+			}
+			if c.Tenants[i].TunnelToken == "" {
+				if tok := envStr("TUNNEL_TOKEN", ""); tok != "" {
+					c.Tenants[i].TunnelToken = tok
+				}
+			}
 		}
 	}
+}
+
+// CurrentMonth returns the current UTC year-month key (YYYY-MM).
+func CurrentMonth() string {
+	return time.Now().Format("2006-01")
+}
+
+// TenantFullSubdomain returns the DNS label under BaseDomain for a tenant's WebService.
+func TenantFullSubdomain(t Tenant, ws WebService) string {
+	return strings.ToLower(strings.TrimSpace(t.SubdomainPrefix) + strings.TrimSpace(ws.Subdomain))
+}
+
+// TenantSSHKeyPath returns the private key path for a tenant's Navicat SSH key.
+// Owner keeps /data/navicat_id_ed25519 for backwards compatibility with v1.0.
+func TenantSSHKeyPath(dataDir, tenantID string) string {
+	if tenantID == OwnerTenantID {
+		return filepath.Join(dataDir, "navicat_id_ed25519")
+	}
+	return filepath.Join(dataDir, "ssh_keys", tenantID+"_ed25519")
+}
+
+// FindTenantByID finds a tenant by ID inside a Config snapshot.
+func (c Config) FindTenantByID(id string) (*Tenant, int) {
+	for i := range c.Tenants {
+		if c.Tenants[i].ID == id {
+			return &c.Tenants[i], i
+		}
+	}
+	return nil, -1
+}
+
+// FindTenantByUsername finds a tenant by username (constant-time comparison).
+func (c Config) FindTenantByUsername(username string) (*Tenant, int) {
+	for i := range c.Tenants {
+		if subtle.ConstantTimeCompare([]byte(c.Tenants[i].Username), []byte(username)) == 1 {
+			return &c.Tenants[i], i
+		}
+	}
+	return nil, -1
+}
+
+// FindTenantByToken finds a tenant by TunnelToken (constant-time comparison).
+func (c Config) FindTenantByToken(token string) (*Tenant, int) {
+	if token == "" {
+		return nil, -1
+	}
+	for i := range c.Tenants {
+		if c.Tenants[i].TunnelToken != "" && subtle.ConstantTimeCompare([]byte(c.Tenants[i].TunnelToken), []byte(token)) == 1 {
+			return &c.Tenants[i], i
+		}
+	}
+	return nil, -1
+}
+
+// FindTenantBySSHUser finds a tenant by SSH tunnel username.
+func (c Config) FindTenantBySSHUser(sshUser string) (*Tenant, int) {
+	for i := range c.Tenants {
+		if c.Tenants[i].SSHTunnelUser == sshUser {
+			return &c.Tenants[i], i
+		}
+	}
+	return nil, -1
 }
 
 func envStr(key, def string) string {
@@ -303,6 +519,28 @@ func (s *Store) Update(fn func(c *Config) error) (Config, error) {
 	return cloneConfig(s.cfg), nil
 }
 
+// SaveQuotaUsage persists tenant monthly byte counters without bumping config.Version.
+func (s *Store) SaveQuotaUsage(usage map[string]int64, month string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for i := range s.cfg.Tenants {
+		t := &s.cfg.Tenants[i]
+		if t.QuotaMonth != month {
+			t.QuotaMonth = month
+			changed = true
+		}
+		if b, ok := usage[t.ID]; ok && b != t.UsedBytes {
+			t.UsedBytes = b
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
 func (s *Store) saveLocked() error {
 	raw, err := json.MarshalIndent(s.cfg, "", "  ")
 	if err != nil {
@@ -320,19 +558,38 @@ func (s *Store) saveLocked() error {
 
 func cloneConfig(c Config) Config {
 	out := c
-	if c.WebServices != nil {
-		out.WebServices = make([]WebService, len(c.WebServices))
-		copy(out.WebServices, c.WebServices)
-	}
-	if c.TCPServices != nil {
-		out.TCPServices = make([]TCPService, len(c.TCPServices))
-		copy(out.TCPServices, c.TCPServices)
-	}
-	if c.IPAllowlist != nil {
-		out.IPAllowlist = make([]IPAllowEntry, len(c.IPAllowlist))
-		copy(out.IPAllowlist, c.IPAllowlist)
+	if c.Tenants != nil {
+		out.Tenants = make([]Tenant, len(c.Tenants))
+		for i, t := range c.Tenants {
+			tc := t
+			if t.WebServices != nil {
+				tc.WebServices = make([]WebService, len(t.WebServices))
+				copy(tc.WebServices, t.WebServices)
+			}
+			if t.TCPServices != nil {
+				tc.TCPServices = make([]TCPService, len(t.TCPServices))
+				copy(tc.TCPServices, t.TCPServices)
+			}
+			if t.IPAllowlist != nil {
+				tc.IPAllowlist = make([]IPAllowEntry, len(t.IPAllowlist))
+				copy(tc.IPAllowlist, t.IPAllowlist)
+			}
+			out.Tenants[i] = tc
+		}
 	}
 	return out
+}
+
+// ValidateTenantID validates a new tenant ID.
+func ValidateTenantID(id string) error {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !tenantIDRe.MatchString(id) {
+		return fmt.Errorf("用户 ID 格式无效: %q（仅允许 2-22 位小写字母、数字和连字符）", id)
+	}
+	if id == OwnerTenantID || id == "admin" || id == "tunnel" || id == "root" {
+		return fmt.Errorf("用户 ID %q 为系统保留名", id)
+	}
+	return nil
 }
 
 // ValidateSubdomain validates a DNS label for a service subdomain.
@@ -344,16 +601,20 @@ func ValidateSubdomain(sub string) error {
 	return nil
 }
 
-// ValidateWebService validates a WebService entry.
-func ValidateWebService(ws WebService, adminSub string) error {
+// ValidateWebService validates a WebService entry across all tenants.
+func ValidateWebService(c Config, t Tenant, ws WebService, excludeID string) error {
 	if strings.TrimSpace(ws.Name) == "" {
 		return errors.New("服务名称不能为空")
 	}
 	if err := ValidateSubdomain(ws.Subdomain); err != nil {
 		return err
 	}
-	if strings.EqualFold(ws.Subdomain, adminSub) {
-		return fmt.Errorf("子域名 %q 与管理台保留子域冲突", ws.Subdomain)
+	fullSub := TenantFullSubdomain(t, ws)
+	if err := ValidateSubdomain(fullSub); err != nil {
+		return fmt.Errorf("完整子域名 %q 无效", fullSub)
+	}
+	if strings.EqualFold(fullSub, c.AdminSubdomain) {
+		return fmt.Errorf("子域名 %q 与管理台保留子域冲突", fullSub)
 	}
 	if strings.TrimSpace(ws.TargetHost) == "" {
 		return errors.New("内网目标地址不能为空")
@@ -364,11 +625,21 @@ func ValidateWebService(ws WebService, adminSub string) error {
 	if ws.TargetScheme != "" && ws.TargetScheme != "http" && ws.TargetScheme != "https" {
 		return errors.New("协议仅支持 http 或 https")
 	}
+	for _, other := range c.Tenants {
+		for _, existing := range other.WebServices {
+			if other.ID == t.ID && existing.ID == excludeID {
+				continue
+			}
+			if strings.EqualFold(TenantFullSubdomain(other, existing), fullSub) {
+				return fmt.Errorf("外网子域名 %q 已被占用", fullSub)
+			}
+		}
+	}
 	return nil
 }
 
-// ValidateTCPService validates a TCPService entry.
-func ValidateTCPService(ts TCPService) error {
+// ValidateTCPService validates a TCPService entry across all tenants.
+func ValidateTCPService(c Config, tenantID string, ts TCPService, excludeID string) error {
 	if strings.TrimSpace(ts.Name) == "" {
 		return errors.New("服务名称不能为空")
 	}
@@ -383,6 +654,19 @@ func ValidateTCPService(ts TCPService) error {
 	}
 	if ts.PublicPort != 0 && (ts.PublicPort < 20000 || ts.PublicPort > 20999) {
 		return errors.New("公网临时直连端口必须在 20000-20999 之间（或留空为 0）")
+	}
+	for _, other := range c.Tenants {
+		for _, existing := range other.TCPServices {
+			if other.ID == tenantID && existing.ID == excludeID {
+				continue
+			}
+			if existing.VPSLocalPort == ts.VPSLocalPort {
+				return fmt.Errorf("VPS 内部映射端口 %d 已被占用", ts.VPSLocalPort)
+			}
+			if ts.PublicPort > 0 && existing.PublicPort == ts.PublicPort {
+				return fmt.Errorf("公网临时端口 %d 已被占用", ts.PublicPort)
+			}
+		}
 	}
 	return nil
 }

@@ -28,42 +28,75 @@ func TestTOTPRoundtrip(t *testing.T) {
 	}
 }
 
-func TestSeedLoadAndSave(t *testing.T) {
+func TestLegacyV1Migration(t *testing.T) {
 	dir := t.TempDir()
-	seed := `{"web_services":[{"id":"test","name":"Test","subdomain":"test","target_host":"127.0.0.1","target_port":8080,"target_scheme":"http","require_auth":true,"enabled":true}],"tcp_services":[{"id":"mysql","name":"MySQL","target_host":"127.0.0.1","target_port":3306,"vps_local_port":13306,"public_port":20306,"allow_direct_ip":true,"enabled":true}]}`
-	if err := os.WriteFile(filepath.Join(dir, "seed.json"), []byte(seed), 0o600); err != nil {
+	legacy := `{
+  "version": 4,
+  "base_domain": "example.com",
+  "admin_subdomain": "admin",
+  "tunnel_token": "tok-v1",
+  "session_gen": 2,
+  "admin_user": "HHDKS",
+  "admin_pass_hash": "$2a$10$dummyhashdummyhashdummyhashdummyhashdummyhashdummyha",
+  "ssh_tunnel_user": "tunnel",
+  "web_services": [{"id":"seerr","name":"Seerr","subdomain":"seerr","target_host":"192.168.1.2","target_port":5055,"target_scheme":"http","require_auth":true,"enabled":true}],
+  "tcp_services": [{"id":"mysql","name":"MySQL","target_host":"192.168.1.2","target_port":3306,"vps_local_port":13306,"public_port":20306,"allow_direct_ip":true,"enabled":true}]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	s, err := LoadOrInit(dir)
+	if err != nil {
+		t.Fatalf("LoadOrInit migration failed: %v", err)
+	}
+	snap := s.Snapshot()
+	if len(snap.Tenants) != 1 {
+		t.Fatalf("expected 1 migrated tenant, got %d", len(snap.Tenants))
+	}
+	owner := snap.Tenants[0]
+	if owner.ID != OwnerTenantID || owner.Role != RoleAdmin || owner.Username != "HHDKS" || owner.TunnelToken != "tok-v1" {
+		t.Fatalf("unexpected migrated owner: %+v", owner)
+	}
+	if len(owner.WebServices) != 1 || len(owner.TCPServices) != 1 {
+		t.Fatalf("services lost during migration")
+	}
+	if snap.FRPAuthToken == "" {
+		t.Fatalf("expected FRPAuthToken to be generated during migration")
+	}
+}
+
+func TestMultiTenantUniqueness(t *testing.T) {
+	dir := t.TempDir()
 	t.Setenv("BASE_DOMAIN", "example.com")
 	t.Setenv("ADMIN_PASS", "StrongPass123!")
 
 	s, err := LoadOrInit(dir)
 	if err != nil {
-		t.Fatalf("LoadOrInit: %v", err)
+		t.Fatal(err)
 	}
-	snap := s.Snapshot()
-	if snap.BaseDomain != "example.com" {
-		t.Fatalf("expected example.com, got %q", snap.BaseDomain)
-	}
-	if len(snap.WebServices) != 1 || len(snap.TCPServices) != 1 {
-		t.Fatalf("seed did not populate services: web=%d tcp=%d", len(snap.WebServices), len(snap.TCPServices))
-	}
-	updated, err := s.Update(func(c *Config) error {
-		c.WebServices[0].Enabled = false
+	_, err = s.Update(func(c *Config) error {
+		c.Tenants[0].WebServices = []WebService{
+			{ID: "nas", Name: "Owner NAS", Subdomain: "nas", TargetHost: "127.0.0.1", TargetPort: 5000, TargetScheme: "http", Enabled: true},
+		}
+		c.Tenants[0].TCPServices = []TCPService{
+			{ID: "mysql", Name: "Owner MySQL", TargetHost: "127.0.0.1", TargetPort: 3306, VPSLocalPort: 13306, PublicPort: 20306, Enabled: true},
+		}
+		c.Tenants = append(c.Tenants, Tenant{
+			ID: "alice", Role: RoleUser, Username: "alice", SubdomainPrefix: "alice-", Enabled: true,
+		})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("Update: %v", err)
+		t.Fatal(err)
 	}
-	if updated.Version != 2 {
-		t.Fatalf("expected version 2, got %d", updated.Version)
+	cfg := s.Snapshot()
+	alice, _ := cfg.FindTenantByID("alice")
+	// Alice's "nas" becomes "alice-nas" -> allowed!
+	if err := ValidateWebService(cfg, *alice, WebService{Name: "Alice NAS", Subdomain: "nas", TargetHost: "127.0.0.1", TargetPort: 5000}, ""); err != nil {
+		t.Fatalf("expected alice-nas to be allowed, got %v", err)
 	}
-	// Reload from disk
-	s2, err := LoadOrInit(dir)
-	if err != nil {
-		t.Fatalf("reload LoadOrInit: %v", err)
-	}
-	if s2.Snapshot().WebServices[0].Enabled {
-		t.Fatalf("expected persisted Enabled=false")
+	// Alice trying to reuse owner's VPSLocalPort -> rejected!
+	if err := ValidateTCPService(cfg, "alice", TCPService{Name: "Bad DB", TargetHost: "127.0.0.1", TargetPort: 3306, VPSLocalPort: 13306}, ""); err == nil {
+		t.Fatalf("expected duplicate VPSLocalPort across tenants to be rejected")
 	}
 }

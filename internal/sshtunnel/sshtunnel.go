@@ -19,6 +19,7 @@ import (
 
 	"nasgate/internal/auth"
 	"nasgate/internal/config"
+	"nasgate/internal/quota"
 )
 
 type directTCPIPPayload struct {
@@ -29,9 +30,10 @@ type directTCPIPPayload struct {
 }
 
 // Server is a pure-Go, zero-shell SSH server allowing ONLY direct-tcpip forwarding
-// to enabled loopback TCP services configured in Store.
+// to enabled loopback TCP services belonging to the authenticated tenant.
 type Server struct {
 	store   *config.Store
+	tracker *quota.Tracker
 	addr    string
 	hostKey ssh.Signer
 	limiter *auth.RateLimiter
@@ -41,11 +43,14 @@ type Server struct {
 	closed   bool
 }
 
-// EnsureClientKeypair ensures an Ed25519 client keypair exists for Navicat SSH tunnel auth.
-// Returns the OpenSSH authorized_keys formatted public key string.
-func EnsureClientKeypair(dataDir string, forceRegen bool) (string, error) {
-	privPath := filepath.Join(dataDir, "navicat_id_ed25519")
+// EnsureTenantKeypair ensures an Ed25519 client keypair exists for a tenant's Navicat SSH tunnel.
+// Owner preserves /data/navicat_id_ed25519 for v1.0 compatibility; others use /data/ssh_keys/<id>_ed25519.
+func EnsureTenantKeypair(dataDir, tenantID string, forceRegen bool) (string, error) {
+	privPath := config.TenantSSHKeyPath(dataDir, tenantID)
 	pubPath := privPath + ".pub"
+	if err := os.MkdirAll(filepath.Dir(privPath), 0o700); err != nil {
+		return "", err
+	}
 	if !forceRegen {
 		if pubBytes, err := os.ReadFile(pubPath); err == nil && len(strings.TrimSpace(string(pubBytes))) > 0 {
 			if _, err := os.Stat(privPath); err == nil {
@@ -57,7 +62,7 @@ func EnsureClientKeypair(dataDir string, forceRegen bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pemBlock, err := ssh.MarshalPrivateKey(priv, "nasgate-navicat")
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "nasgate-"+tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -96,14 +101,15 @@ func EnsureHostKey(dataDir string) (ssh.Signer, error) {
 	return ssh.ParsePrivateKey(raw)
 }
 
-// New creates a new zero-shell SSH tunnel server bound to addr.
-func New(store *config.Store, addr string) (*Server, error) {
+// New creates a new multi-tenant zero-shell SSH tunnel server bound to addr.
+func New(store *config.Store, tracker *quota.Tracker, addr string) (*Server, error) {
 	hk, err := EnsureHostKey(store.DataDir())
 	if err != nil {
 		return nil, fmt.Errorf("ensure ssh host key: %w", err)
 	}
 	return &Server{
 		store:   store,
+		tracker: tracker,
 		addr:    addr,
 		hostKey: hk,
 		limiter: auth.NewRateLimiter(10, 5*time.Minute, 15*time.Minute),
@@ -120,7 +126,7 @@ func (s *Server) Start() (string, error) {
 	s.listener = ln
 	s.mu.Unlock()
 	go s.acceptLoop(ln)
-	log.Printf("[sshtunnel] zero-shell SSH tunnel gateway listening on %s", ln.Addr().String())
+	log.Printf("[sshtunnel] multi-tenant zero-shell SSH tunnel gateway listening on %s", ln.Addr().String())
 	return ln.Addr().String(), nil
 }
 
@@ -159,33 +165,41 @@ func (s *Server) buildSSHConfig(remoteIP string) *ssh.ServerConfig {
 				return nil, fmt.Errorf("too many failed attempts")
 			}
 			c := s.store.Snapshot()
-			if meta.User() != c.SSHTunnelUser || strings.TrimSpace(c.SSHTunnelPublicKey) == "" {
+			t, _ := c.FindTenantBySSHUser(meta.User())
+			if t == nil || !t.Enabled || strings.TrimSpace(t.SSHTunnelPublicKey) == "" {
 				s.limiter.RecordFailure(remoteIP, time.Now())
 				return nil, fmt.Errorf("unauthorized")
 			}
-			allowed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(c.SSHTunnelPublicKey))
+			if s.tracker != nil && s.tracker.IsExceeded(t.ID) {
+				return nil, fmt.Errorf("monthly traffic quota exceeded")
+			}
+			allowed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(t.SSHTunnelPublicKey))
 			if err != nil || string(allowed.Marshal()) != string(key.Marshal()) {
 				s.limiter.RecordFailure(remoteIP, time.Now())
 				return nil, fmt.Errorf("unauthorized key")
 			}
 			s.limiter.RecordSuccess(remoteIP)
-			return &ssh.Permissions{}, nil
+			return &ssh.Permissions{Extensions: map[string]string{"tenant_id": t.ID}}, nil
 		},
 		PasswordCallback: func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
 			if s.limiter.IsBlocked(remoteIP, time.Now()) {
 				return nil, fmt.Errorf("too many failed attempts")
 			}
 			c := s.store.Snapshot()
-			if meta.User() != c.SSHTunnelUser || strings.TrimSpace(c.SSHTunnelPassHash) == "" {
+			t, _ := c.FindTenantBySSHUser(meta.User())
+			if t == nil || !t.Enabled || strings.TrimSpace(t.SSHTunnelPassHash) == "" {
 				s.limiter.RecordFailure(remoteIP, time.Now())
 				return nil, fmt.Errorf("unauthorized")
 			}
-			if err := bcrypt.CompareHashAndPassword([]byte(c.SSHTunnelPassHash), password); err != nil {
+			if s.tracker != nil && s.tracker.IsExceeded(t.ID) {
+				return nil, fmt.Errorf("monthly traffic quota exceeded")
+			}
+			if err := bcrypt.CompareHashAndPassword([]byte(t.SSHTunnelPassHash), password); err != nil {
 				s.limiter.RecordFailure(remoteIP, time.Now())
 				return nil, fmt.Errorf("invalid password")
 			}
 			s.limiter.RecordSuccess(remoteIP)
-			return &ssh.Permissions{}, nil
+			return &ssh.Permissions{Extensions: map[string]string{"tenant_id": t.ID}}, nil
 		},
 	}
 	cfg.AddHostKey(s.hostKey)
@@ -206,6 +220,14 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	defer sshConn.Close()
 	_ = rawConn.SetDeadline(time.Time{})
 
+	tenantID := ""
+	if sshConn.Permissions != nil {
+		tenantID = sshConn.Permissions.Extensions["tenant_id"]
+	}
+	if tenantID == "" {
+		return
+	}
+
 	go ssh.DiscardRequests(reqs)
 
 	for newChan := range chans {
@@ -218,21 +240,28 @@ func (s *Server) handleConn(rawConn net.Conn) {
 			_ = newChan.Reject(ssh.ConnectionFailed, "invalid direct-tcpip payload")
 			continue
 		}
-		if !s.isAllowedTarget(payload.TargetAddr, int(payload.TargetPort)) {
-			_ = newChan.Reject(ssh.Prohibited, "target port is not allowlisted")
+		if !s.isAllowedTarget(tenantID, payload.TargetAddr, int(payload.TargetPort)) {
+			_ = newChan.Reject(ssh.Prohibited, "target port is not allowlisted for this tenant")
 			continue
 		}
-		go s.forwardChannel(newChan, int(payload.TargetPort))
+		go s.forwardChannel(newChan, tenantID, int(payload.TargetPort))
 	}
 }
 
-func (s *Server) isAllowedTarget(host string, port int) bool {
+func (s *Server) isAllowedTarget(tenantID, host string, port int) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
 		return false
 	}
+	if s.tracker != nil && s.tracker.IsExceeded(tenantID) {
+		return false
+	}
 	c := s.store.Snapshot()
-	for _, svc := range c.TCPServices {
+	t, _ := c.FindTenantByID(tenantID)
+	if t == nil || !t.Enabled {
+		return false
+	}
+	for _, svc := range t.TCPServices {
 		if svc.Enabled && svc.VPSLocalPort == port {
 			return true
 		}
@@ -240,7 +269,7 @@ func (s *Server) isAllowedTarget(host string, port int) bool {
 	return false
 }
 
-func (s *Server) forwardChannel(newChan ssh.NewChannel, port int) {
+func (s *Server) forwardChannel(newChan ssh.NewChannel, tenantID string, port int) {
 	dest, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 10*time.Second)
 	if err != nil {
 		_ = newChan.Reject(ssh.ConnectionFailed, "backend unreachable")
@@ -264,10 +293,31 @@ func (s *Server) forwardChannel(newChan ssh.NewChannel, port int) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(ch, dest)
+		s.copyMetered(ch, dest, tenantID)
 		_ = ch.CloseWrite()
 	}()
 	wg.Wait()
 	_ = ch.Close()
 	_ = dest.Close()
+}
+
+func (s *Server) copyMetered(dst io.Writer, src io.Reader, tenantID string) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if s.tracker != nil {
+				s.tracker.Add(tenantID, int64(n))
+				if s.tracker.IsExceeded(tenantID) {
+					return
+				}
+			}
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
 }

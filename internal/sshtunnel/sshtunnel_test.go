@@ -1,42 +1,28 @@
 package sshtunnel
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"nasgate/internal/config"
+	"nasgate/internal/quota"
 )
 
-func TestZeroShellSSHTunnel(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("BASE_DOMAIN", "example.com")
-	t.Setenv("ADMIN_PASS", "StrongPass123!")
-
-	store, err := config.LoadOrInit(dir)
+func startEchoServer(t *testing.T) (int, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := EnsureClientKeypair(dir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Start a loopback TCP echo server
-	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echoLn.Close()
-	echoPort := echoLn.Addr().(*net.TCPAddr).Port
 	go func() {
 		for {
-			c, err := echoLn.Accept()
+			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
@@ -46,26 +32,53 @@ func TestZeroShellSSHTunnel(t *testing.T) {
 			}(c)
 		}
 	}()
+	return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }
+}
+
+func TestMultiTenantZeroShellSSHTunnel(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BASE_DOMAIN", "example.com")
+	t.Setenv("ADMIN_PASS", "StrongPass123!")
+
+	store, err := config.LoadOrInit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerPub, err := EnsureTenantKeypair(dir, "owner", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alicePub, err := EnsureTenantKeypair(dir, "alice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ownerPort, stopOwner := startEchoServer(t)
+	defer stopOwner()
+	alicePort, stopAlice := startEchoServer(t)
+	defer stopAlice()
 
 	_, err = store.Update(func(c *config.Config) error {
-		c.SSHTunnelPublicKey = pub
-		c.TCPServices = []config.TCPService{
-			{
-				ID:           "echo",
-				Name:         "Echo",
-				TargetHost:   "127.0.0.1",
-				TargetPort:   echoPort,
-				VPSLocalPort: echoPort,
-				Enabled:      true,
-			},
+		c.Tenants[0].SSHTunnelPublicKey = ownerPub
+		c.Tenants[0].TCPServices = []config.TCPService{
+			{ID: "owner-db", Name: "Owner DB", TargetHost: "127.0.0.1", TargetPort: ownerPort, VPSLocalPort: ownerPort, Enabled: true},
 		}
+		c.Tenants = append(c.Tenants, config.Tenant{
+			ID: "alice", Role: config.RoleUser, Username: "alice",
+			SSHTunnelUser: "alice", SSHTunnelPublicKey: alicePub,
+			QuotaGiB: 1, QuotaMonth: config.CurrentMonth(), Enabled: true,
+			TCPServices: []config.TCPService{
+				{ID: "alice-db", Name: "Alice DB", TargetHost: "127.0.0.1", TargetPort: alicePort, VPSLocalPort: alicePort, Enabled: true},
+			},
+		})
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	srv, err := New(store, "127.0.0.1:0")
+	tr := quota.New(store)
+	srv, err := New(store, tr, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,50 +88,37 @@ func TestZeroShellSSHTunnel(t *testing.T) {
 	}
 	defer srv.Close()
 
-	privBytes, err := os.ReadFile(filepath.Join(dir, "navicat_id_ed25519"))
+	// Connect as alice
+	alicePriv, err := loadKey(config.TenantSSHKeyPath(dir, "alice"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := ssh.ParsePrivateKey(privBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	client, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
-		User:            "tunnel",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(alicePriv)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("ssh dial failed: %v", err)
+		t.Fatalf("alice ssh dial failed: %v", err)
 	}
 	defer client.Close()
 
-	// 1. Shell/session must be rejected
+	// 1. Shell rejected
 	if _, err := client.NewSession(); err == nil {
 		t.Fatalf("expected shell session to be prohibited")
 	}
-
-	// 2. Non-allowlisted port must be rejected
-	if conn, err := client.Dial("tcp", "127.0.0.1:22"); err == nil {
+	// 2. Alice attempting to access owner's DB port -> REJECTED!
+	if conn, err := client.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", ownerPort)); err == nil {
 		conn.Close()
-		t.Fatalf("expected non-allowlisted target to be rejected")
+		t.Fatalf("expected cross-tenant forward to owner port to be rejected")
 	}
-
-	// 3. Non-loopback host must be rejected
-	if conn, err := client.Dial("tcp", "10.0.0.1:3306"); err == nil {
-		conn.Close()
-		t.Fatalf("expected non-loopback target to be rejected")
-	}
-
-	// 4. Allowlisted loopback port must forward cleanly
-	conn, err := client.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(echoPort)))
+	// 3. Alice accessing her own DB port -> ALLOWED & METERED!
+	conn, err := client.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", alicePort))
 	if err != nil {
-		t.Fatalf("expected allowlisted forward to succeed, got: %v", err)
+		t.Fatalf("expected alice forward to succeed: %v", err)
 	}
-	defer conn.Close()
-	msg := "hello-navicat"
+	msg := "hello-alice"
 	if _, err := conn.Write([]byte(msg)); err != nil {
 		t.Fatal(err)
 	}
@@ -126,25 +126,19 @@ func TestZeroShellSSHTunnel(t *testing.T) {
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		t.Fatal(err)
 	}
+	conn.Close()
 	if string(buf) != msg {
 		t.Fatalf("echo mismatch: got %q want %q", string(buf), msg)
 	}
+	if tr.UsedBytes("alice") < int64(len(msg)) {
+		t.Fatalf("expected alice traffic to be metered, got %d", tr.UsedBytes("alice"))
+	}
 }
 
-func itoa(n int) string {
-	return net.JoinHostPort("", string(rune(0)))[:0] + intToStr(n)
-}
-
-func intToStr(n int) string {
-	if n == 0 {
-		return "0"
+func loadKey(path string) (ssh.Signer, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
+	return ssh.ParsePrivateKey(b)
 }

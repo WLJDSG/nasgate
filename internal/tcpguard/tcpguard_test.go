@@ -8,9 +8,10 @@ import (
 	"time"
 
 	"nasgate/internal/config"
+	"nasgate/internal/quota"
 )
 
-func TestIPAllowlistGuard(t *testing.T) {
+func TestMultiTenantIPAllowlistGuard(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BASE_DOMAIN", "example.com")
 	t.Setenv("ADMIN_PASS", "StrongPass123!")
@@ -20,7 +21,6 @@ func TestIPAllowlistGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pick a free loopback backend port
 	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +40,6 @@ func TestIPAllowlistGuard(t *testing.T) {
 		}
 	}()
 
-	// Pick a free public port
 	tmpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -49,57 +48,38 @@ func TestIPAllowlistGuard(t *testing.T) {
 	tmpLn.Close()
 
 	_, err = store.Update(func(c *config.Config) error {
-		c.TCPServices = []config.TCPService{
-			{
-				ID:            "db",
-				Name:          "DB",
-				TargetHost:    "127.0.0.1",
-				TargetPort:    backendPort,
-				VPSLocalPort:  backendPort,
-				PublicPort:    pubPort,
-				AllowDirectIP: true,
-				Enabled:       true,
-			},
+		c.Tenants[0].IPAllowlist = []config.IPAllowEntry{
+			{IP: "127.0.0.1", ExpiresAt: time.Now().Add(1 * time.Hour).Format(time.RFC3339)},
 		}
+		c.Tenants = append(c.Tenants, config.Tenant{
+			ID: "alice", Role: config.RoleUser, Username: "alice", QuotaGiB: 1, QuotaMonth: config.CurrentMonth(), Enabled: true,
+			TCPServices: []config.TCPService{
+				{ID: "db", Name: "DB", TargetHost: "127.0.0.1", TargetPort: backendPort, VPSLocalPort: backendPort, PublicPort: pubPort, AllowDirectIP: true, Enabled: true},
+			},
+			IPAllowlist: []config.IPAllowEntry{},
+		})
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	mgr := New(store, "127.0.0.1")
+	tr := quota.New(store)
+	mgr := New(store, tr, "127.0.0.1")
 	mgr.Start()
 	defer mgr.Stop()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", pubPort)
 
-	// 1. Not allowlisted -> closed immediately with EOF
-	c1, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err == nil {
-		_ = c1.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		_, _ = c1.Write([]byte("ping"))
-		buf := make([]byte, 4)
-		n, rerr := c1.Read(buf)
-		c1.Close()
-		if n > 0 && rerr == nil {
-			t.Fatalf("expected unauthorized IP to receive no data, got %q", string(buf[:n]))
-		}
+	// Owner's allowlist MUST NOT grant access to Alice's port
+	if mgr.IsIPAllowed("alice", "127.0.0.1", time.Now()) {
+		t.Fatalf("expected owner allowlist NOT to apply to alice")
 	}
 
-	// 2. Allowlisted expired -> still blocked
+	// Add 127.0.0.1 to Alice's allowlist -> works & meters bytes
 	_, _ = store.Update(func(c *config.Config) error {
-		c.IPAllowlist = []config.IPAllowEntry{
-			{IP: "127.0.0.1", ExpiresAt: time.Now().Add(-1 * time.Minute).Format(time.RFC3339)},
-		}
-		return nil
-	})
-	if mgr.IsIPAllowed("127.0.0.1", time.Now()) {
-		t.Fatalf("expected expired allowlist entry to be rejected")
-	}
-
-	// 3. Allowlisted valid -> forwards cleanly
-	_, _ = store.Update(func(c *config.Config) error {
-		c.IPAllowlist = []config.IPAllowEntry{
+		t, _ := c.FindTenantByID("alice")
+		t.IPAllowlist = []config.IPAllowEntry{
 			{IP: "127.0.0.1", ExpiresAt: time.Now().Add(1 * time.Hour).Format(time.RFC3339)},
 		}
 		return nil

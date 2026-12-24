@@ -10,17 +10,15 @@ import (
 
 func TestSessionSignVerify(t *testing.T) {
 	now := time.Now()
-	tok := SignSession("secret-1", "admin", 3, now)
-	if user, ok := VerifySession("secret-1", tok, 3, now.Add(time.Hour)); !ok || user != "admin" {
-		t.Fatalf("expected valid session, got user=%q ok=%v", user, ok)
+	tok := SignSession("secret-1", "alice", "alice", "user", 3, now)
+	info, ok := VerifySession("secret-1", tok, now.Add(time.Hour))
+	if !ok || info.TenantID != "alice" || info.User != "alice" || info.Role != "user" || info.Gen != 3 {
+		t.Fatalf("unexpected session info: %+v ok=%v", info, ok)
 	}
-	if _, ok := VerifySession("wrong", tok, 3, now); ok {
+	if _, ok := VerifySession("wrong", tok, now); ok {
 		t.Fatalf("expected wrong secret to fail")
 	}
-	if _, ok := VerifySession("secret-1", tok, 4, now); ok {
-		t.Fatalf("expected mismatched session generation to fail")
-	}
-	if _, ok := VerifySession("secret-1", tok, 3, now.Add(SessionTTL+time.Second)); ok {
+	if _, ok := VerifySession("secret-1", tok, now.Add(SessionTTL+time.Second)); ok {
 		t.Fatalf("expected expired session to fail")
 	}
 }
@@ -45,31 +43,47 @@ func TestSafeRedirect(t *testing.T) {
 	}
 }
 
-func TestForwardAuthHandler(t *testing.T) {
-	h := ForwardAuthHandler("sec", 1, "admin", "example.com")
+func TestForwardAuthCrossTenantIsolationAndQuota(t *testing.T) {
+	lookup := func(tenantID string) (string, int64, bool, bool) {
+		switch tenantID {
+		case "owner":
+			return "sec", 1, true, false
+		case "bob":
+			return "sec", 1, true, true // quota exceeded
+		default:
+			return "sec", 0, false, false
+		}
+	}
+	h := ForwardAuthHandler(lookup, "admin", "example.com")
 
-	// Unauthenticated -> 302 to login
-	req := httptest.NewRequest(http.MethodGet, "/_nasgate/auth", nil)
+	// Alice cookie attempting to access owner's service -> 302 login
+	aliceTok := SignSession("sec", "alice", "alice", "user", 1, time.Now())
+	req := httptest.NewRequest(http.MethodGet, "/_nasgate/auth?tenant=owner", nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "seerr.example.com")
 	req.Header.Set("X-Forwarded-Uri", "/tv")
+	req.AddCookie(&http.Cookie{Name: CookieName, Value: aliceTok})
 	w := httptest.NewRecorder()
 	h(w, req)
-	if w.Code != http.StatusFound {
-		t.Fatalf("expected 302, got %d", w.Code)
-	}
-	loc := w.Header().Get("Location")
-	if !strings.HasPrefix(loc, "https://admin.example.com/login?rd=") {
-		t.Fatalf("unexpected redirect location: %q", loc)
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://admin.example.com/login?rd=") {
+		t.Fatalf("expected cross-tenant redirect 302, got %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 
-	// Authenticated -> 200 OK
-	tok := SignSession("sec", "admin", 1, time.Now())
-	req2 := httptest.NewRequest(http.MethodGet, "/_nasgate/auth", nil)
-	req2.AddCookie(&http.Cookie{Name: CookieName, Value: tok})
+	// Owner cookie accessing owner's service -> 200 OK
+	ownerTok := SignSession("sec", "owner", "HHDKS", "admin", 1, time.Now())
+	req2 := httptest.NewRequest(http.MethodGet, "/_nasgate/auth?tenant=owner", nil)
+	req2.AddCookie(&http.Cookie{Name: CookieName, Value: ownerTok})
 	w2 := httptest.NewRecorder()
 	h(w2, req2)
 	if w2.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w2.Code)
+		t.Fatalf("expected 200 for owner, got %d", w2.Code)
+	}
+
+	// Quota exceeded tenant -> 403 Forbidden
+	req3 := httptest.NewRequest(http.MethodGet, "/_nasgate/auth?tenant=bob", nil)
+	w3 := httptest.NewRecorder()
+	h(w3, req3)
+	if w3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for quota-exceeded tenant, got %d", w3.Code)
 	}
 }
