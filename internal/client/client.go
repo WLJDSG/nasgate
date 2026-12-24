@@ -1,0 +1,231 @@
+package client
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"nasgate/internal/config"
+	"nasgate/internal/frp"
+)
+
+// Runner polls the NasGate server for config updates and manages local helper proxies + frpc.
+type Runner struct {
+	serverURL      string
+	tunnelToken    string
+	overrideFRP    string
+	dataDir        string
+	httpClient     *http.Client
+	frpc           *frp.ClientManager
+	lastVersion    int64
+	mu             sync.Mutex
+	helperServers  []*http.Server
+	helperListener []net.Listener
+}
+
+// New creates a new client runner.
+func New(serverURL, tunnelToken, overrideFRP, dataDir string) *Runner {
+	return &Runner{
+		serverURL:   strings.TrimRight(strings.TrimSpace(serverURL), "/"),
+		tunnelToken: strings.TrimSpace(tunnelToken),
+		overrideFRP: strings.TrimSpace(overrideFRP),
+		dataDir:     dataDir,
+		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		frpc:        &frp.ClientManager{},
+	}
+}
+
+// Run blocks until stopCh is closed, polling config every 5 seconds.
+func (r *Runner) Run(stopCh <-chan struct{}) {
+	_ = os.MkdirAll(r.dataDir, 0o700)
+	// Try loading cached config first for fast boot
+	if cfg, err := r.loadCache(); err == nil && cfg.Version > 0 {
+		log.Printf("[client] loaded cached config version=%d", cfg.Version)
+		r.applyConfig(cfg)
+	}
+
+	r.syncOnce()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			r.frpc.Stop()
+			r.stopHelpers()
+			return
+		case <-ticker.C:
+			r.syncOnce()
+		}
+	}
+}
+
+func (r *Runner) syncOnce() {
+	req, err := http.NewRequest(http.MethodGet, r.serverURL+"/api/client/config", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+r.tunnelToken)
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		log.Printf("[client] config sync error: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[client] config sync returned HTTP %d", resp.StatusCode)
+		return
+	}
+	var cfg config.ClientConfig
+	if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+		log.Printf("[client] decode config error: %v", err)
+		return
+	}
+	if cfg.Version == r.lastVersion && r.lastVersion > 0 {
+		return
+	}
+	log.Printf("[client] applying new config version=%d (web=%d, tcp=%d)", cfg.Version, len(cfg.WebServices), len(cfg.TCPServices))
+	_ = r.saveCache(cfg)
+	r.applyConfig(cfg)
+}
+
+func (r *Runner) applyConfig(cfg config.ClientConfig) {
+	r.stopHelpers()
+	webTargets := make(map[string]frp.ClientProxyTarget)
+
+	for _, svc := range cfg.WebServices {
+		if !svc.Enabled {
+			continue
+		}
+		scheme := strings.ToLower(strings.TrimSpace(svc.TargetScheme))
+		if scheme == "" {
+			scheme = "http"
+		}
+		// Plain HTTP without custom Host header can be proxied directly by frpc
+		if scheme == "http" && strings.TrimSpace(svc.HostHeader) == "" {
+			webTargets[svc.ID] = frp.ClientProxyTarget{
+				LocalIP:   svc.TargetHost,
+				LocalPort: svc.TargetPort,
+			}
+			continue
+		}
+		// Otherwise spin up a tiny loopback reverse proxy that sets Host, supports HTTPS LAN backends,
+		// and rewrites redirects pointing to host_header back to the external HTTPS subdomain.
+		port, err := r.startHelperProxy(svc, scheme, cfg.BaseDomain)
+		if err != nil {
+			log.Printf("[client] failed to start helper proxy for %s: %v", svc.ID, err)
+			continue
+		}
+		webTargets[svc.ID] = frp.ClientProxyTarget{
+			LocalIP:   "127.0.0.1",
+			LocalPort: port,
+		}
+	}
+
+	serverAddr := cfg.FRPServerAddr
+	if r.overrideFRP != "" {
+		serverAddr = r.overrideFRP
+	}
+	if err := r.frpc.Apply(serverAddr, cfg.FRPServerPort, r.tunnelToken, cfg, webTargets); err != nil {
+		log.Printf("[client] failed to apply frpc config: %v", err)
+		return
+	}
+	r.lastVersion = cfg.Version
+}
+
+func (r *Runner) startHelperProxy(svc config.WebService, scheme, baseDomain string) (int, error) {
+	targetURL := &url.URL{
+		Scheme: scheme,
+		Host:   fmt.Sprintf("%s:%d", svc.TargetHost, svc.TargetPort),
+	}
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy.Transport = &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	origDirector := proxy.Director
+	externalHost := fmt.Sprintf("%s.%s", strings.ToLower(svc.Subdomain), strings.ToLower(baseDomain))
+	hostHeader := strings.TrimSpace(svc.HostHeader)
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		if hostHeader != "" {
+			req.Host = hostHeader
+		}
+		req.Header.Set("X-Forwarded-Proto", "https")
+	}
+	if hostHeader != "" && baseDomain != "" {
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			loc := resp.Header.Get("Location")
+			if loc == "" {
+				return nil
+			}
+			u, err := url.Parse(loc)
+			if err != nil {
+				return nil
+			}
+			if strings.EqualFold(u.Hostname(), hostHeader) {
+				u.Scheme = "https"
+				u.Host = externalHost
+				resp.Header.Set("Location", u.String())
+			}
+			return nil
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	srv := &http.Server{Handler: proxy}
+	r.mu.Lock()
+	r.helperListener = append(r.helperListener, ln)
+	r.helperServers = append(r.helperServers, srv)
+	r.mu.Unlock()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func (r *Runner) stopHelpers() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, srv := range r.helperServers {
+		_ = srv.Close()
+	}
+	for _, ln := range r.helperListener {
+		_ = ln.Close()
+	}
+	r.helperServers = nil
+	r.helperListener = nil
+}
+
+func (r *Runner) cachePath() string {
+	return filepath.Join(r.dataDir, "last_config.json")
+}
+
+func (r *Runner) saveCache(cfg config.ClientConfig) error {
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(r.cachePath(), raw, 0o600)
+}
+
+func (r *Runner) loadCache() (config.ClientConfig, error) {
+	var cfg config.ClientConfig
+	raw, err := os.ReadFile(r.cachePath())
+	if err != nil {
+		return cfg, err
+	}
+	err = json.Unmarshal(raw, &cfg)
+	return cfg, err
+}

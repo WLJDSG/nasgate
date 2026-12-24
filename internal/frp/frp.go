@@ -1,0 +1,158 @@
+package frp
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+
+	"nasgate/internal/config"
+)
+
+const frpsConfigPath = "/tmp/frps.toml"
+const frpcConfigPath = "/tmp/frpc.toml"
+
+// ServerManager supervises frps with proxyBindAddr strictly locked to 127.0.0.1.
+type ServerManager struct {
+	mu  sync.Mutex
+	cmd *exec.Cmd
+}
+
+// RenderFRPS generates frps.toml. CRITICAL: proxyBindAddr is always 127.0.0.1 so
+// forwarded database TCP ports are NEVER exposed directly on public interfaces.
+func RenderFRPS(c config.Config) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("bindPort = %d\n", c.FRPBindPort))
+	b.WriteString("proxyBindAddr = \"127.0.0.1\"\n")
+	b.WriteString(fmt.Sprintf("vhostHTTPPort = %d\n", c.FRPVhostHTTPPort))
+	b.WriteString("auth.method = \"token\"\n")
+	b.WriteString(fmt.Sprintf("auth.token = %q\n", c.TunnelToken))
+	b.WriteString("allowPorts = [\n  { start = 10000, end = 29999 }\n]\n")
+	b.WriteString("log.level = \"info\"\n")
+	return b.String()
+}
+
+// Start writes frps.toml and launches frps.
+func (s *ServerManager) Start(c config.Config) error {
+	if err := os.WriteFile(frpsConfigPath, []byte(RenderFRPS(c)), 0o600); err != nil {
+		return err
+	}
+	cmd := exec.Command("frps", "-c", frpsConfigPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start frps: %w", err)
+	}
+	s.mu.Lock()
+	s.cmd = cmd
+	s.mu.Unlock()
+	log.Printf("[frps] started (pid=%d, bindPort=%d, proxyBindAddr=127.0.0.1)", cmd.Process.Pid, c.FRPBindPort)
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("[frps] exited: %v", err)
+		}
+	}()
+	return nil
+}
+
+// Stop terminates frps.
+func (s *ServerManager) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd != nil && s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+		_, _ = s.cmd.Process.Wait()
+		s.cmd = nil
+	}
+}
+
+// ClientProxyTarget maps a WebService ID to a local target address (either direct or helper proxy).
+type ClientProxyTarget struct {
+	LocalIP   string
+	LocalPort int
+}
+
+// ClientManager supervises frpc on the NAS client side.
+type ClientManager struct {
+	mu  sync.Mutex
+	cmd *exec.Cmd
+}
+
+// RenderFRPC builds frpc.toml from the synced ClientConfig.
+func RenderFRPC(serverAddr string, serverPort int, token string, cfg config.ClientConfig, webTargets map[string]ClientProxyTarget) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("serverAddr = %q\n", serverAddr))
+	b.WriteString(fmt.Sprintf("serverPort = %d\n", serverPort))
+	b.WriteString("auth.method = \"token\"\n")
+	b.WriteString(fmt.Sprintf("auth.token = %q\n", token))
+	b.WriteString("log.level = \"info\"\n\n")
+
+	for _, svc := range cfg.WebServices {
+		if !svc.Enabled || svc.Subdomain == "" || cfg.BaseDomain == "" {
+			continue
+		}
+		target, ok := webTargets[svc.ID]
+		if !ok {
+			target = ClientProxyTarget{LocalIP: svc.TargetHost, LocalPort: svc.TargetPort}
+		}
+		fqdn := fmt.Sprintf("%s.%s", strings.ToLower(svc.Subdomain), strings.ToLower(cfg.BaseDomain))
+		b.WriteString("[[proxies]]\n")
+		b.WriteString(fmt.Sprintf("name = %q\n", "web-"+svc.Subdomain))
+		b.WriteString("type = \"http\"\n")
+		b.WriteString(fmt.Sprintf("localIP = %q\n", target.LocalIP))
+		b.WriteString(fmt.Sprintf("localPort = %d\n", target.LocalPort))
+		b.WriteString(fmt.Sprintf("customDomains = [%q]\n\n", fqdn))
+	}
+
+	for _, svc := range cfg.TCPServices {
+		if !svc.Enabled || svc.VPSLocalPort <= 0 {
+			continue
+		}
+		b.WriteString("[[proxies]]\n")
+		b.WriteString(fmt.Sprintf("name = %q\n", "tcp-"+svc.ID))
+		b.WriteString("type = \"tcp\"\n")
+		b.WriteString(fmt.Sprintf("localIP = %q\n", svc.TargetHost))
+		b.WriteString(fmt.Sprintf("localPort = %d\n", svc.TargetPort))
+		b.WriteString(fmt.Sprintf("remotePort = %d\n\n", svc.VPSLocalPort))
+	}
+
+	return b.String()
+}
+
+// Apply writes frpc.toml and restarts frpc cleanly.
+func (m *ClientManager) Apply(serverAddr string, serverPort int, token string, cfg config.ClientConfig, webTargets map[string]ClientProxyTarget) error {
+	m.Stop()
+	content := RenderFRPC(serverAddr, serverPort, token, cfg, webTargets)
+	if err := os.WriteFile(frpcConfigPath, []byte(content), 0o600); err != nil {
+		return err
+	}
+	cmd := exec.Command("frpc", "-c", frpcConfigPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start frpc: %w", err)
+	}
+	m.mu.Lock()
+	m.cmd = cmd
+	m.mu.Unlock()
+	log.Printf("[frpc] started (pid=%d, server=%s:%d, version=%d)", cmd.Process.Pid, serverAddr, serverPort, cfg.Version)
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("[frpc] exited: %v", err)
+		}
+	}()
+	return nil
+}
+
+// Stop terminates the running frpc process.
+func (m *ClientManager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cmd != nil && m.cmd.Process != nil {
+		_ = m.cmd.Process.Kill()
+		_, _ = m.cmd.Process.Wait()
+		m.cmd = nil
+	}
+}

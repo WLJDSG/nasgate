@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>NasGate · 统一登录</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="login-wrap">
+    <form class="login-card" id="loginForm">
+      <div class="brand-logo">N</div>
+      <h1>NasGate 统一网关</h1>
+      <p>一次登录，免密访问所有受保护的家庭 NAS 服务</p>
+
+      <div class="field" style="margin-bottom:12px">
+        <label>用户名</label>
+        <input id="username" name="username" autocomplete="username" placeholder="请输入用户名" required>
+      </div>
+      <div class="field" style="margin-bottom:12px">
+        <label>密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      </div>
+      <div class="field" style="margin-bottom:8px">
+        <label>两步验证码（如已开启 2FA）</label>
+        <input id="totp" name="totp" inputmode="numeric" maxlength="6" placeholder="未开启可留空">
+      </div>
+      <div class="msg" id="errMsg"></div>
+      <button class="btn btn-primary" type="submit" style="width:100%;margin-top:8px;padding:10px">登 录</button>
+    </form>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const rd = params.get("rd") || "/";
+    document.getElementById("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById("errMsg");
+      errEl.textContent = "";
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            username: document.getElementById("username").value.trim(),
+            password: document.getElementById("password").value,
+            totp: document.getElementById("totp").value.trim(),
+            redirect: rd
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errEl.textContent = data.error || "登录失败";
+          return;
+        }
+        location.href = data.redirect || "/";
+      } catch (err) {
+        errEl.textContent = "网络错误，请重试";
+      }
+    });
+  </script>
+</body>
+</html>

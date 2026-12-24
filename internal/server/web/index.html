@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>NasGate · 家庭 NAS 公网网关</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">N</div>
+        <div>
+          <h1>NasGate 公网网关</h1>
+          <small id="subtitle">加载中...</small>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span class="badge" id="nasBadge"><span class="dot"></span><span>NAS 检测中</span></span>
+        <button class="btn btn-sm" id="logoutBtn">退出登录</button>
+      </div>
+    </header>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="portal">服务导航</button>
+      <button class="tab" data-tab="web">Web 服务</button>
+      <button class="tab" data-tab="tcp">数据库 / TCP (Navicat)</button>
+      <button class="tab" data-tab="client">NAS 客户端</button>
+      <button class="tab" data-tab="security">安全设置</button>
+    </nav>
+
+    <section class="panel active" id="tab-portal"></section>
+
+    <section class="panel" id="tab-web">
+      <div class="section-title">
+        <span>已配置的 Web 反向代理服务（改完自动热更新 Caddy 与 NAS frpc）</span>
+        <button class="btn btn-primary btn-sm" id="addWebBtn">+ 添加 Web 服务</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>外网地址</th>
+              <th>内网目标</th>
+              <th>状态</th>
+              <th>认证策略</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="webTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-tcp">
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <h3 class="card-title">Navicat / DataGrip SSH 隧道连接参数（默认推荐，公网零裸露端口）</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <a class="btn btn-primary btn-sm" href="/api/ssh/key">下载私钥 (.pem)</a>
+            <button class="btn btn-sm" id="regenSSHKeyBtn">重置私钥</button>
+          </div>
+        </div>
+        <p class="card-desc">在 Navicat「SSH」页勾选「使用 SSH 隧道」，填入下方参数；「常规」页主机始终填 <code>127.0.0.1</code>，端口填下表中的「VPS 内部映射端口」。</p>
+        <div class="kv-grid" id="sshInfoGrid"></div>
+      </div>
+
+      <div class="section-title">
+        <span>TCP / 数据库服务清单</span>
+        <button class="btn btn-primary btn-sm" id="addTCPBtn">+ 添加 TCP 服务</button>
+      </div>
+      <div class="table-wrap" style="margin-bottom:18px">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>内网地址</th>
+              <th>Navicat 隧道端口 (127.0.0.1)</th>
+              <th>临时直连公网端口</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tcpTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">临时 IP 白名单直连（给不支持 SSH 隧道的本地代码/工具用）</h3>
+          <button class="btn btn-primary btn-sm" id="allowMeBtn">放行我当前 IP (12 小时)</button>
+        </div>
+        <p class="card-desc">当前访问 IP：<code id="yourIP">-</code>（未在白名单的 IP 访问临时直连端口会被直接断开）</p>
+        <div class="table-wrap" style="margin-top:10px">
+          <table>
+            <thead>
+              <tr><th>IP</th><th>备注</th><th>过期时间</th><th>操作</th></tr>
+            </thead>
+            <tbody id="allowTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-client">
+      <div class="card" style="margin-bottom:16px">
+        <h3 class="card-title">NAS 客户端同步状态</h3>
+        <div class="kv-grid" id="clientStatusGrid"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">绿联 / 群晖 / 飞牛 NAS 端 docker-compose.yml 模板</h3>
+          <button class="btn btn-sm" id="copyComposeBtn">复制模板</button>
+        </div>
+        <pre class="codebox" id="clientComposeBox"></pre>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-security">
+      <div class="grid">
+        <div class="card">
+          <h3 class="card-title">修改管理员密码</h3>
+          <div class="field" style="margin:12px 0">
+            <label>新密码（至少 8 位）</label>
+            <input id="newAdminPass" type="password">
+          </div>
+          <button class="btn btn-primary btn-sm" id="saveAdminPassBtn">更新密码</button>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">两步验证 (TOTP / 2FA)</h3>
+          <p class="card-desc" id="totpStatusText">状态：加载中...</p>
+          <div id="totpSetupBox" style="display:none;margin-top:10px">
+            <div class="field" style="margin-bottom:8px">
+              <label>密钥（添加到 Apple 密码 / Google Authenticator）</label>
+              <input id="totpSecretOut" readonly class="mono">
+            </div>
+            <div class="field" style="margin-bottom:8px">
+              <label>输入 6 位动态验证码确认开启</label>
+              <input id="totpConfirmCode" maxlength="6" inputmode="numeric">
+            </div>
+            <button class="btn btn-primary btn-sm" id="enableTOTPBtn">验证并开启 2FA</button>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px">
+            <button class="btn btn-sm" id="setupTOTPBtn">配置 2FA</button>
+            <button class="btn btn-danger btn-sm" id="disableTOTPBtn" style="display:none">关闭 2FA</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">SSH 隧道密码（可选）</h3>
+          <p class="card-desc">默认推荐私钥登录；如需临时使用密码连接 Navicat，可在此设置（留空清除）。</p>
+          <div class="field" style="margin:12px 0">
+            <label>新 SSH 隧道密码（留空则清除）</label>
+            <input id="newSSHPass" type="password">
+          </div>
+          <button class="btn btn-sm" id="saveSSHPassBtn">保存 SSH 密码</button>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">会话管理</h3>
+          <p class="card-desc">踢出所有已登录浏览器设备的免登 Cookie，需重新输入账密。</p>
+          <button class="btn btn-danger btn-sm" style="margin-top:14px" id="revokeSessionsBtn">注销全部设备会话</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Web Service Modal -->
+  <div class="modal-backdrop" id="webModal">
+    <div class="modal">
+      <h3 id="webModalTitle">添加 Web 服务</h3>
+      <form id="webForm">
+        <input type="hidden" id="webOrigID">
+        <div class="form-row">
+          <div class="field"><label>显示名称</label><input id="webName" required></div>
+          <div class="field"><label>分类</label><input id="webCategory" placeholder="如：观影入口"></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>子域名</label><input id="webSubdomain" placeholder="如：seerr" required></div>
+          <div class="field"><label>启动路径（可选）</label><input id="webPath" placeholder="如：/xxl-job-admin"></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>内网目标 IP / 主机</label><input id="webTargetHost" placeholder="192.168.31.2" required></div>
+          <div class="field"><label>内网端口</label><input id="webTargetPort" type="number" min="1" max="65535" required></div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label>内网协议</label>
+            <select id="webTargetScheme"><option value="http">HTTP</option><option value="https">HTTPS</option></select>
+          </div>
+          <div class="field"><label>自定义 Host 头（接 Lucky 可填）</label><input id="webHostHeader" placeholder="如：nas.hhdks.com"></div>
+        </div>
+        <div class="field"><label>备注说明</label><input id="webDesc"></div>
+        <div class="checkbox-row">
+          <label><input type="checkbox" id="webEnabled" checked> 启用公网访问</label>
+          <label><input type="checkbox" id="webRequireAuth" checked> 套统一登录保护（关闭则为 App 直通）</label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" onclick="closeModal('webModal')">取消</button>
+          <button type="submit" class="btn btn-primary">保存并生效</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- TCP Service Modal -->
+  <div class="modal-backdrop" id="tcpModal">
+    <div class="modal">
+      <h3 id="tcpModalTitle">添加 TCP 服务</h3>
+      <form id="tcpForm">
+        <input type="hidden" id="tcpOrigID">
+        <div class="form-row">
+          <div class="field"><label>显示名称</label><input id="tcpName" placeholder="如：MySQL 8" required></div>
+          <div class="field"><label>备注说明</label><input id="tcpDesc" placeholder="如：开发库"></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>内网目标 IP</label><input id="tcpTargetHost" placeholder="192.168.31.2" required></div>
+          <div class="field"><label>内网端口</label><input id="tcpTargetPort" type="number" min="1" max="65535" required></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>VPS 内部映射端口 (10000-29999)</label><input id="tcpVPSPort" type="number" min="10000" max="29999" required></div>
+          <div class="field"><label>临时直连公网端口 (20000-20999，可选)</label><input id="tcpPubPort" type="number" min="0" max="20999" placeholder="留空为 0"></div>
+        </div>
+        <div class="checkbox-row">
+          <label><input type="checkbox" id="tcpEnabled" checked> 启用隧道</label>
+          <label><input type="checkbox" id="tcpAllowDirect" checked> 允许白名单 IP 临时直连公网端口</label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" onclick="closeModal('tcpModal')">取消</button>
+          <button type="submit" class="btn btn-primary">保存并生效</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

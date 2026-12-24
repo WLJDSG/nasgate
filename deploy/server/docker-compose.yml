@@ -1,0 +1,10 @@
+services:
+  nasgate-server:
+    image: ghcr.io/wljdsg/nasgate:latest
+    container_name: nasgate-server
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
