@@ -15,11 +15,17 @@ import (
 	"sync"
 	"time"
 
+	"nasgate/internal/caddy"
 	"nasgate/internal/config"
 	"nasgate/internal/frp"
+	"nasgate/internal/server"
+	"nasgate/internal/sshtunnel"
 )
 
-// Runner polls the NasGate server for tenant config updates and manages local helper proxies + frpc.
+// Runner polls the NasGate server for tenant config updates and manages either:
+//   - Standard mode: local helper reverse proxies + frpc
+//   - E2EE zero-trust mode: NAS-local Caddy (19443), local portal (19090),
+//     local zero-shell SSH server (19222), and frpc forwarding ONLY encrypted TCP streams.
 type Runner struct {
 	serverURL         string
 	tunnelToken       string
@@ -32,6 +38,11 @@ type Runner struct {
 	mu                sync.Mutex
 	helperServers     []*http.Server
 	helperListener    []net.Listener
+
+	e2eeStarted bool
+	localCaddy  *caddy.Manager
+	localSSH    *sshtunnel.Server
+	localHTTP   *http.Server
 }
 
 // New creates a new client runner.
@@ -50,7 +61,7 @@ func New(serverURL, tunnelToken, overrideFRP, dataDir string) *Runner {
 func (r *Runner) Run(stopCh <-chan struct{}) {
 	_ = os.MkdirAll(r.dataDir, 0o700)
 	if cfg, err := r.loadCache(); err == nil && cfg.Version > 0 {
-		log.Printf("[client] loaded cached config version=%d tenant=%s", cfg.Version, cfg.TenantID)
+		log.Printf("[client] loaded cached config version=%d tenant=%s e2ee=%v", cfg.Version, cfg.TenantID, cfg.E2EE)
 		r.applyConfig(cfg)
 	}
 
@@ -62,6 +73,7 @@ func (r *Runner) Run(stopCh <-chan struct{}) {
 		case <-stopCh:
 			r.frpc.Stop()
 			r.stopHelpers()
+			r.stopE2EE()
 			return
 		case <-ticker.C:
 			r.syncOnce()
@@ -93,8 +105,8 @@ func (r *Runner) syncOnce() {
 	if cfg.Version == r.lastVersion && cfg.QuotaExceeded == r.lastQuotaExceeded && r.lastVersion > 0 {
 		return
 	}
-	log.Printf("[client] applying config version=%d tenant=%s quota_exceeded=%v (web=%d, tcp=%d)",
-		cfg.Version, cfg.TenantID, cfg.QuotaExceeded, len(cfg.WebServices), len(cfg.TCPServices))
+	log.Printf("[client] applying config version=%d tenant=%s e2ee=%v quota_exceeded=%v (web=%d, tcp=%d)",
+		cfg.Version, cfg.TenantID, cfg.E2EE, cfg.QuotaExceeded, len(cfg.WebServices), len(cfg.TCPServices))
 	_ = r.saveCache(cfg)
 	r.applyConfig(cfg)
 }
@@ -103,7 +115,9 @@ func (r *Runner) applyConfig(cfg config.ClientConfig) {
 	r.stopHelpers()
 	webTargets := make(map[string]frp.ClientProxyTarget)
 
-	if !cfg.QuotaExceeded {
+	if cfg.E2EE {
+		r.ensureLocalE2EE(cfg)
+	} else if !cfg.QuotaExceeded {
 		for _, svc := range cfg.WebServices {
 			if !svc.Enabled {
 				continue
@@ -141,6 +155,99 @@ func (r *Runner) applyConfig(cfg config.ClientConfig) {
 	}
 	r.lastVersion = cfg.Version
 	r.lastQuotaExceeded = cfg.QuotaExceeded
+}
+
+func (r *Runner) ensureLocalE2EE(cfg config.ClientConfig) {
+	r.mu.Lock()
+	if r.e2eeStarted {
+		r.mu.Unlock()
+		return
+	}
+	r.e2eeStarted = true
+	r.mu.Unlock()
+
+	localStore, genPass, err := config.LoadOrInitLocalE2EE(
+		r.dataDir,
+		cfg.BaseDomain,
+		cfg.SubdomainPrefix,
+		cfg.FRPServerAddr,
+		cfg.E2EESSHPublicPort,
+	)
+	if err != nil {
+		log.Printf("[e2ee] failed to init local E2EE store: %v", err)
+		return
+	}
+	if genPass != "" {
+		log.Printf("[e2ee] initialized local admin account (username=%s, password=%s) — set LOCAL_ADMIN_PASS to customize",
+			localStore.Snapshot().Tenants[0].Username, genPass)
+	}
+	pubKey, err := sshtunnel.EnsureTenantKeypair(r.dataDir, config.OwnerTenantID, false)
+	if err != nil {
+		log.Printf("[e2ee] failed to init local SSH keypair: %v", err)
+		return
+	}
+	if localStore.Snapshot().Tenants[0].SSHTunnelPublicKey == "" {
+		_, _ = localStore.Update(func(c *config.Config) error {
+			c.Tenants[0].SSHTunnelPublicKey = pubKey
+			return nil
+		})
+	}
+
+	localCaddy := caddy.NewLocalE2EE(localStore, 19090, 19443)
+	if err := localCaddy.Start(); err != nil {
+		log.Printf("[e2ee] failed to start local Caddy: %v", err)
+		return
+	}
+	localSSH, err := sshtunnel.New(localStore, nil, "127.0.0.1:19222")
+	if err != nil {
+		log.Printf("[e2ee] failed to init local SSH server: %v", err)
+		localCaddy.Stop()
+		return
+	}
+	localSSH.SetLocalE2EEMode(true)
+	if _, err := localSSH.Start(); err != nil {
+		log.Printf("[e2ee] failed to start local SSH server: %v", err)
+		localCaddy.Stop()
+		return
+	}
+
+	localApp := server.New(localStore, nil, localCaddy, nil, nil)
+	localApp.SetLocalE2EEMode(true)
+	httpSrv := &http.Server{
+		Addr:              "127.0.0.1:19090",
+		Handler:           localApp.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		log.Printf("[e2ee] private NAS portal running at https://%s.%s (ZERO visibility on relay VPS)",
+			localStore.Snapshot().AdminSubdomain, cfg.BaseDomain)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("[e2ee] local portal error: %v", err)
+		}
+	}()
+
+	r.mu.Lock()
+	r.localCaddy = localCaddy
+	r.localSSH = localSSH
+	r.localHTTP = httpSrv
+	r.mu.Unlock()
+}
+
+func (r *Runner) stopE2EE() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.localHTTP != nil {
+		_ = r.localHTTP.Close()
+		r.localHTTP = nil
+	}
+	if r.localSSH != nil {
+		_ = r.localSSH.Close()
+		r.localSSH = nil
+	}
+	if r.localCaddy != nil {
+		r.localCaddy.Stop()
+		r.localCaddy = nil
+	}
 }
 
 func (r *Runner) startHelperProxy(svc config.WebService, scheme, subdomainPrefix, baseDomain string) (int, error) {

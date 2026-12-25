@@ -295,14 +295,18 @@ function renderTenants() {
   if (!tbody) return;
   tbody.innerHTML = tenantsCache.map(t => {
     const quotaText = t.quota_gib > 0 ? `${fmtGiB(t.used_bytes)} / ${t.quota_gib} GiB` : `${fmtGiB(t.used_bytes)} GiB / 不限`;
+    const modeBadge = t.e2ee
+      ? `<span class="badge ok">E2EE 盲转发</span>`
+      : `<span class="badge">托管模式</span>`;
     return `<tr>
-      <td><code>${esc(t.id)}</code> ${t.online ? `<span class="badge ok">在线</span>` : ""}</td>
+      <td><code>${esc(t.id)}</code> ${t.online ? `<span class="badge ok">在线</span>` : ""} ${modeBadge}</td>
       <td>${esc(t.username)} ${t.role === "admin" ? `<span class="badge ok">管理员</span>` : ""}</td>
       <td><code>${esc(t.subdomain_prefix || "(无前缀)")}</code></td>
       <td>${quotaText} ${t.quota_exceeded ? `<span class="badge danger">已限流</span>` : ""}</td>
-      <td>Web ${t.web_count} / TCP ${t.tcp_count}</td>
+      <td>${t.e2ee ? `本地私管 (SSH:${t.e2ee_ssh_public_port})` : `Web ${t.web_count} / TCP ${t.tcp_count}`}</td>
       <td>${t.id === "owner" ? `<span class="badge ok">主账号</span>` : `<button class="toggle ${t.enabled ? "on" : ""}" onclick="toggleTenant('${esc(t.id)}', ${!t.enabled})">${t.enabled ? "已启用" : "已停用"}</button>`}</td>
       <td style="white-space:nowrap">
+        ${t.id === "owner" ? "" : `<button class="btn btn-sm" onclick="toggleTenantE2EE('${esc(t.id)}', ${!t.e2ee})">${t.e2ee ? "切托管" : "切E2EE"}</button>`}
         <button class="btn btn-sm" onclick="editTenantQuota('${esc(t.id)}', ${t.quota_gib})">配额</button>
         <button class="btn btn-sm" onclick="resetTenantQuota('${esc(t.id)}')">清零</button>
         <button class="btn btn-sm" onclick="showTenantCompose('${esc(t.id)}')">接入配置</button>
@@ -310,6 +314,15 @@ function renderTenants() {
       </td>
     </tr>`;
   }).join("");
+}
+
+async function toggleTenantE2EE(id, e2ee) {
+  await api(`/api/admin/tenants/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify({ e2ee })
+  });
+  toast(e2ee ? "已切换为 E2EE 端到端加密盲转发模式" : "已切换为托管模式");
+  await loadTenants();
 }
 
 async function toggleTenant(id, enabled) {
@@ -347,7 +360,34 @@ function showTenantCompose(id) {
   const t = tenantsCache.find(x => x.id === id);
   if (!t) return;
   const serverURL = `https://${state.admin_subdomain}.${state.base_domain}`;
-  const text = `管理台地址：${serverURL}
+  let text = "";
+  if (t.e2ee) {
+    text = `【E2EE 端到端加密 / 零信任盲转发模式】
+你的 HTTPS 证书、登录密码、服务配置与 Navicat SSH 密钥均仅保存在你自己 NAS 本地；
+中继服务器只转发加密密文，无法查看任何网页内容、密码或数据库数据。
+
+你的私密管理台：${t.e2ee_admin_url}
+Navicat SSH 端口：${t.e2ee_ssh_public_port}（用户名 tunnel，私钥在你自己管理台下载）
+子域前缀：${t.subdomain_prefix}
+月流量配额：${t.quota_gib > 0 ? t.quota_gib + " GiB" : "不限"}
+
+# 对方 NAS 端 docker-compose.yml
+services:
+  nasgate-client:
+    image: ghcr.io/wljdsg/nasgate:latest
+    container_name: nasgate-client
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    environment:
+      - MODE=client
+      - SERVER_URL=${serverURL}
+      - TUNNEL_TOKEN=${t.tunnel_token}
+      - LOCAL_ADMIN_USER=${t.username}
+      - LOCAL_ADMIN_PASS=请改成你自己的本地强密码`;
+  } else {
+    text = `管理台地址：${serverURL}
 登录用户名：${t.username}
 子域前缀：${t.subdomain_prefix || "(无)"}
 SSH 用户名：${t.ssh_tunnel_user}
@@ -366,6 +406,7 @@ services:
       - MODE=client
       - SERVER_URL=${serverURL}
       - TUNNEL_TOKEN=${t.tunnel_token}`;
+  }
   document.getElementById("onboardText").textContent = text;
   openModal("onboardModal");
 }
@@ -473,6 +514,7 @@ document.getElementById("tcpForm").addEventListener("submit", async (e) => {
 document.getElementById("addTenantBtn").addEventListener("click", () => {
   document.getElementById("tenantForm").reset();
   document.getElementById("tenQuota").value = "30";
+  document.getElementById("tenE2EE").checked = true;
   openModal("tenantModal");
 });
 
@@ -483,13 +525,41 @@ document.getElementById("tenantForm").addEventListener("submit", async (e) => {
     username: document.getElementById("tenUser").value.trim(),
     password: document.getElementById("tenPass").value,
     quota_gib: Number(document.getElementById("tenQuota").value || 0),
-    subdomain_prefix: document.getElementById("tenPrefix").value.trim().toLowerCase()
+    subdomain_prefix: document.getElementById("tenPrefix").value.trim().toLowerCase(),
+    e2ee: document.getElementById("tenE2EE").checked
   };
   try {
     const res = await api("/api/admin/tenants", { method: "POST", body: JSON.stringify(payload) });
     closeModal("tenantModal");
     await loadTenants();
-    const text = `管理台地址：${res.server_url}
+    let text = "";
+    if (res.e2ee) {
+      text = `【E2EE 端到端加密 / 零信任盲转发模式】
+你的 HTTPS 证书、登录密码、服务配置与 Navicat SSH 密钥均仅保存在你自己 NAS 本地；
+中继服务器只转发加密密文，无法查看任何网页内容、密码或数据库数据。
+
+你的私密管理台：${res.e2ee_admin_url}
+Navicat SSH 端口：${res.e2ee_ssh_public_port}（用户名 tunnel，私钥在你自己管理台下载）
+子域前缀：${res.prefix}
+月流量配额：${res.quota_gib > 0 ? res.quota_gib + " GiB" : "不限"}
+
+# 对方 NAS 端 docker-compose.yml
+services:
+  nasgate-client:
+    image: ghcr.io/wljdsg/nasgate:latest
+    container_name: nasgate-client
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    environment:
+      - MODE=client
+      - SERVER_URL=${res.server_url}
+      - TUNNEL_TOKEN=${res.tunnel_token}
+      - LOCAL_ADMIN_USER=${res.username}
+      - LOCAL_ADMIN_PASS=请改成你自己的本地强密码`;
+    } else {
+      text = `管理台地址：${res.server_url}
 登录用户名：${res.username}
 初始密码：${payload.password}
 子域前缀：${res.prefix}
@@ -508,6 +578,7 @@ services:
       - MODE=client
       - SERVER_URL=${res.server_url}
       - TUNNEL_TOKEN=${res.tunnel_token}`;
+    }
     document.getElementById("onboardText").textContent = text;
     openModal("onboardModal");
   } catch (err) { alert(err.message); }

@@ -32,15 +32,24 @@ type directTCPIPPayload struct {
 // Server is a pure-Go, zero-shell SSH server allowing ONLY direct-tcpip forwarding
 // to enabled loopback TCP services belonging to the authenticated tenant.
 type Server struct {
-	store   *config.Store
-	tracker *quota.Tracker
-	addr    string
-	hostKey ssh.Signer
-	limiter *auth.RateLimiter
+	store     *config.Store
+	tracker   *quota.Tracker
+	addr      string
+	hostKey   ssh.Signer
+	limiter   *auth.RateLimiter
+	localE2EE bool
 
 	mu       sync.Mutex
 	listener net.Listener
 	closed   bool
+}
+
+// SetLocalE2EEMode configures the SSH server to run inside a tenant's NAS,
+// dialing the matching TCPService's LAN target host:port directly.
+func (s *Server) SetLocalE2EEMode(enabled bool) {
+	s.mu.Lock()
+	s.localE2EE = enabled
+	s.mu.Unlock()
 }
 
 // EnsureTenantKeypair ensures an Ed25519 client keypair exists for a tenant's Navicat SSH tunnel.
@@ -270,7 +279,22 @@ func (s *Server) isAllowedTarget(tenantID, host string, port int) bool {
 }
 
 func (s *Server) forwardChannel(newChan ssh.NewChannel, tenantID string, port int) {
-	dest, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 10*time.Second)
+	targetAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	s.mu.Lock()
+	localMode := s.localE2EE
+	s.mu.Unlock()
+	if localMode {
+		cfg := s.store.Snapshot()
+		if t, _ := cfg.FindTenantByID(tenantID); t != nil {
+			for _, svc := range t.TCPServices {
+				if svc.Enabled && svc.VPSLocalPort == port {
+					targetAddr = fmt.Sprintf("%s:%d", svc.TargetHost, svc.TargetPort)
+					break
+				}
+			}
+		}
+	}
+	dest, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
 	if err != nil {
 		_ = newChan.Reject(ssh.ConnectionFailed, "backend unreachable")
 		return

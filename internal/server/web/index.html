@@ -276,6 +276,9 @@
           <div class="field"><label>月流量配额 (GiB，0 为不限)</label><input id="tenQuota" type="number" min="0" step="1" value="30"></div>
         </div>
         <div class="field"><label>子域前缀（留空默认 &lt;用户ID&gt;-）</label><input id="tenPrefix" placeholder="如：zhangsan-"></div>
+        <div class="checkbox-row">
+          <label><input type="checkbox" id="tenE2EE" checked> 开启端到端加密 / 零信任盲转发 (E2EE，机主无法查看明文)</label>
+        </div>
         <div class="modal-actions">
           <button type="button" class="btn" onclick="closeModal('tenantModal')">取消</button>
           <button type="submit" class="btn btn-primary">创建并生成密钥</button>

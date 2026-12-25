@@ -12,36 +12,59 @@ import (
 	"nasgate/internal/config"
 )
 
-const caddyfilePath = "/tmp/nasgate.Caddyfile"
-
 // Manager supervises Caddy and hot-reloads its configuration whenever Store changes.
 type Manager struct {
-	store     *config.Store
-	adminPort int
-	meterPort int
-	enabled   bool
+	store      *config.Store
+	adminPort  int
+	meterPort  int
+	httpsPort  int
+	localE2EE  bool
+	enabled    bool
+	configPath string
 
 	mu  sync.Mutex
 	cmd *exec.Cmd
 }
 
-// New creates a new Caddy manager.
-// adminPort is the control-plane/login HTTP server (18090).
-// meterPort is the tenant-aware metering reverse proxy (18091) sitting in front of frps vhostHTTPPort.
+// New creates a server-mode Caddy manager (https_port=18443 behind sniproxy :443).
 func New(store *config.Store, adminPort, meterPort int, enabled bool) *Manager {
 	return &Manager{
-		store:     store,
-		adminPort: adminPort,
-		meterPort: meterPort,
-		enabled:   enabled,
+		store:      store,
+		adminPort:  adminPort,
+		meterPort:  meterPort,
+		httpsPort:  18443,
+		enabled:    enabled,
+		configPath: "/tmp/nasgate.Caddyfile",
 	}
 }
 
-// Render builds the Caddyfile content from current multi-tenant config and optional /data/extra.caddy.
+// NewLocalE2EE creates a client-side Caddy manager running INSIDE an E2EE tenant's NAS.
+// It terminates TLS locally with certs stored only on the NAS (tls-alpn-01).
+func NewLocalE2EE(store *config.Store, adminPort, httpsPort int) *Manager {
+	return &Manager{
+		store:      store,
+		adminPort:  adminPort,
+		httpsPort:  httpsPort,
+		localE2EE:  true,
+		enabled:    true,
+		configPath: "/tmp/nasgate.local.Caddyfile",
+	}
+}
+
+// Render builds the Caddyfile content from current config.
 func (m *Manager) Render(c config.Config) string {
+	if m.localE2EE {
+		return m.renderLocalE2EE(c)
+	}
 	var b strings.Builder
 	b.WriteString("{\n")
 	b.WriteString("    admin 127.0.0.1:2019\n")
+	b.WriteString(fmt.Sprintf("    https_port %d\n", m.httpsPort))
+	b.WriteString("}\n\n")
+
+	// Catch-all HTTP->HTTPS redirect so plain http:// visits to E2EE subdomains redirect cleanly
+	b.WriteString("http:// {\n")
+	b.WriteString("    redir https://{host}{uri} 308\n")
 	b.WriteString("}\n\n")
 
 	// Admin / Portal site
@@ -54,9 +77,9 @@ func (m *Manager) Render(c config.Config) string {
 		b.WriteString("}\n\n")
 	}
 
-	// Enabled Web services across all enabled tenants
+	// Enabled Web services across all enabled NON-E2EE tenants
 	for _, t := range c.Tenants {
-		if !t.Enabled || c.BaseDomain == "" {
+		if !t.Enabled || t.E2EE || c.BaseDomain == "" {
 			continue
 		}
 		for _, svc := range t.WebServices {
@@ -95,6 +118,65 @@ func (m *Manager) Render(c config.Config) string {
 	return b.String()
 }
 
+func (m *Manager) renderLocalE2EE(c config.Config) string {
+	var b strings.Builder
+	b.WriteString("{\n")
+	b.WriteString("    admin 127.0.0.1:2020\n")
+	b.WriteString("    http_port 19080\n")
+	b.WriteString(fmt.Sprintf("    https_port %d\n", m.httpsPort))
+	b.WriteString("    auto_https disable_redirects\n")
+	b.WriteString("}\n\n")
+
+	if c.BaseDomain != "" && c.AdminSubdomain != "" {
+		b.WriteString(fmt.Sprintf("%s.%s {\n", c.AdminSubdomain, c.BaseDomain))
+		b.WriteString("    bind 127.0.0.1\n")
+		b.WriteString("    tls {\n        issuer acme {\n            disable_http_challenge\n        }\n    }\n")
+		b.WriteString(fmt.Sprintf("    reverse_proxy 127.0.0.1:%d {\n", m.adminPort))
+		b.WriteString("        header_up X-Forwarded-Proto https\n")
+		b.WriteString("        header_up X-Forwarded-Host {host}\n")
+		b.WriteString("    }\n")
+		b.WriteString("}\n\n")
+	}
+
+	if len(c.Tenants) > 0 && c.BaseDomain != "" {
+		t := c.Tenants[0]
+		for _, svc := range t.WebServices {
+			if !svc.Enabled || svc.Subdomain == "" {
+				continue
+			}
+			fullSub := config.TenantFullSubdomain(t, svc)
+			fqdn := fmt.Sprintf("%s.%s", fullSub, strings.ToLower(c.BaseDomain))
+			scheme := strings.ToLower(strings.TrimSpace(svc.TargetScheme))
+			if scheme == "" {
+				scheme = "http"
+			}
+			b.WriteString(fmt.Sprintf("%s {\n", fqdn))
+			b.WriteString("    bind 127.0.0.1\n")
+			b.WriteString("    tls {\n        issuer acme {\n            disable_http_challenge\n        }\n    }\n")
+			if svc.RequireAuth {
+				b.WriteString(fmt.Sprintf("    forward_auth 127.0.0.1:%d {\n", m.adminPort))
+				b.WriteString("        uri /_nasgate/auth?tenant=owner\n")
+				b.WriteString("        header_up X-Forwarded-Proto https\n")
+				b.WriteString("        header_up X-Forwarded-Host {host}\n")
+				b.WriteString("        header_up X-Forwarded-Uri {uri}\n")
+				b.WriteString("    }\n")
+			}
+			b.WriteString(fmt.Sprintf("    reverse_proxy %s://%s:%d {\n", scheme, svc.TargetHost, svc.TargetPort))
+			if strings.TrimSpace(svc.HostHeader) != "" {
+				b.WriteString(fmt.Sprintf("        header_up Host %s\n", strings.TrimSpace(svc.HostHeader)))
+			}
+			b.WriteString("        header_up X-Forwarded-Proto https\n")
+			if scheme == "https" {
+				b.WriteString("        transport http {\n            tls_insecure_skip_verify\n        }\n")
+			}
+			b.WriteString("    }\n")
+			b.WriteString("}\n\n")
+		}
+	}
+
+	return b.String()
+}
+
 // Start writes the Caddyfile and launches the caddy process.
 func (m *Manager) Start() error {
 	if !m.enabled {
@@ -109,7 +191,7 @@ func (m *Manager) Start() error {
 	_ = os.MkdirAll(dataHome, 0o700)
 	_ = os.MkdirAll(cfgHome, 0o700)
 
-	cmd := exec.Command("caddy", "run", "--config", caddyfilePath, "--adapter", "caddyfile")
+	cmd := exec.Command("caddy", "run", "--config", m.configPath, "--adapter", "caddyfile")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(),
@@ -122,7 +204,7 @@ func (m *Manager) Start() error {
 	m.mu.Lock()
 	m.cmd = cmd
 	m.mu.Unlock()
-	log.Printf("[caddy] started embedded Caddy (pid=%d)", cmd.Process.Pid)
+	log.Printf("[caddy] started embedded Caddy (pid=%d, localE2EE=%v, httpsPort=%d)", cmd.Process.Pid, m.localE2EE, m.httpsPort)
 
 	go func() {
 		if err := cmd.Wait(); err != nil {
@@ -140,11 +222,11 @@ func (m *Manager) Reload() error {
 	if err := m.writeCaddyfile(); err != nil {
 		return err
 	}
-	out, err := exec.Command("caddy", "reload", "--config", caddyfilePath, "--adapter", "caddyfile").CombinedOutput()
+	out, err := exec.Command("caddy", "reload", "--config", m.configPath, "--adapter", "caddyfile").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("caddy reload failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	log.Printf("[caddy] reloaded Caddyfile cleanly")
+	log.Printf("[caddy] reloaded Caddyfile cleanly (localE2EE=%v)", m.localE2EE)
 	return nil
 }
 
@@ -160,9 +242,9 @@ func (m *Manager) Stop() {
 
 func (m *Manager) writeCaddyfile() error {
 	content := m.Render(m.store.Snapshot())
-	tmp := caddyfilePath + ".tmp"
+	tmp := m.configPath + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, caddyfilePath)
+	return os.Rename(tmp, m.configPath)
 }

@@ -10,12 +10,14 @@ import (
 	"syscall"
 	"time"
 
+	"nasgate/internal/blindtcp"
 	"nasgate/internal/caddy"
 	"nasgate/internal/client"
 	"nasgate/internal/config"
 	"nasgate/internal/frp"
 	"nasgate/internal/quota"
 	"nasgate/internal/server"
+	"nasgate/internal/sniproxy"
 	"nasgate/internal/sshtunnel"
 	"nasgate/internal/tcpguard"
 )
@@ -46,7 +48,6 @@ func runServer(dataDir string) {
 		log.Fatalf("init config: %v", err)
 	}
 
-	// Ensure Ed25519 client keypair exists for every tenant
 	for _, t := range store.Snapshot().Tenants {
 		pubKey, err := sshtunnel.EnsureTenantKeypair(dataDir, t.ID, false)
 		if err != nil {
@@ -70,18 +71,17 @@ func runServer(dataDir string) {
 
 	adminPort := 18090
 	meterPort := 18091
+	caddyTLSPort := 18443
 
-	// 1. Start per-tenant monthly traffic quota tracker
 	tracker := quota.New(store)
 	tracker.Start()
 
-	// 2. Initialize Caddy manager, TCP guard, and HTTP app
 	caddyEnabled := !strings.EqualFold(strings.TrimSpace(os.Getenv("CADDY_ENABLED")), "false")
 	caddyMgr := caddy.New(store, adminPort, meterPort, caddyEnabled)
 	guardMgr := tcpguard.New(store, tracker, "0.0.0.0")
-	app := server.New(store, tracker, caddyMgr, guardMgr)
+	blindMgr := blindtcp.New(store, tracker, "0.0.0.0")
+	app := server.New(store, tracker, caddyMgr, guardMgr, blindMgr)
 
-	// 3. Start control-plane HTTP server & metering proxy BEFORE frps/caddy
 	httpSrv := &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", adminPort),
 		Handler:           app.Handler(),
@@ -106,13 +106,11 @@ func runServer(dataDir string) {
 	}()
 	time.Sleep(150 * time.Millisecond)
 
-	// 4. Start frps (proxyBindAddr strictly 127.0.0.1, HTTP plugin enforcing tenant isolation)
 	frpsMgr := &frp.ServerManager{}
 	if err := frpsMgr.Start(cfg, adminPort); err != nil {
 		log.Fatalf("start frps: %v", err)
 	}
 
-	// 5. Start multi-tenant zero-shell SSH tunnel gateway for Navicat/DataGrip
 	sshSrv, err := sshtunnel.New(store, tracker, fmt.Sprintf(":%d", cfg.SSHTunnelPort))
 	if err != nil {
 		log.Fatalf("init ssh tunnel: %v", err)
@@ -121,19 +119,30 @@ func runServer(dataDir string) {
 		log.Fatalf("start ssh tunnel: %v", err)
 	}
 
-	// 6. Start IP-allowlisted direct TCP guard
 	guardMgr.Start()
+	blindMgr.Start()
 
-	// 7. Start embedded Caddy
 	if err := caddyMgr.Start(); err != nil {
 		log.Fatalf("start caddy: %v", err)
+	}
+
+	var sniSrv *sniproxy.Server
+	if caddyEnabled {
+		sniSrv = sniproxy.New(store, tracker, ":443", fmt.Sprintf("127.0.0.1:%d", caddyTLSPort), app.Handler())
+		if _, err := sniSrv.Start(); err != nil {
+			log.Fatalf("start sniproxy: %v", err)
+		}
 	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	log.Printf("[server] shutting down...")
+	if sniSrv != nil {
+		_ = sniSrv.Close()
+	}
 	caddyMgr.Stop()
+	blindMgr.Stop()
 	guardMgr.Stop()
 	_ = sshSrv.Close()
 	frpsMgr.Stop()

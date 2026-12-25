@@ -102,10 +102,31 @@ func RenderFRPC(serverAddr string, serverPort int, tenantToken string, cfg confi
 	}
 	b.WriteString("auth.method = \"token\"\n")
 	b.WriteString(fmt.Sprintf("auth.token = %q\n", authToken))
+	b.WriteString("transport.tls.force = true\n")
 	if cfg.TenantID != "" {
 		b.WriteString(fmt.Sprintf("metadatas.tenant_token = %q\n", tenantToken))
 	}
 	b.WriteString("log.level = \"info\"\n\n")
+
+	if cfg.E2EE {
+		if cfg.E2EEHTTPSPort > 0 {
+			b.WriteString("[[proxies]]\n")
+			b.WriteString("name = \"e2ee-https\"\n")
+			b.WriteString("type = \"tcp\"\n")
+			b.WriteString("localIP = \"127.0.0.1\"\n")
+			b.WriteString("localPort = 19443\n")
+			b.WriteString(fmt.Sprintf("remotePort = %d\n\n", cfg.E2EEHTTPSPort))
+		}
+		if cfg.E2EESSHLocalPort > 0 {
+			b.WriteString("[[proxies]]\n")
+			b.WriteString("name = \"e2ee-ssh\"\n")
+			b.WriteString("type = \"tcp\"\n")
+			b.WriteString("localIP = \"127.0.0.1\"\n")
+			b.WriteString("localPort = 19222\n")
+			b.WriteString(fmt.Sprintf("remotePort = %d\n\n", cfg.E2EESSHLocalPort))
+		}
+		return b.String()
+	}
 
 	for _, svc := range cfg.WebServices {
 		if !svc.Enabled || svc.Subdomain == "" || cfg.BaseDomain == "" {

@@ -88,6 +88,10 @@ type Tenant struct {
 	UsedBytes          int64          `json:"used_bytes"`
 	QuotaMonth         string         `json:"quota_month"` // YYYY-MM
 	Enabled            bool           `json:"enabled"`
+	E2EE               bool           `json:"e2ee,omitempty"`
+	E2EEHTTPSPort      int            `json:"e2ee_https_port,omitempty"`
+	E2EESSHLocalPort   int            `json:"e2ee_ssh_local_port,omitempty"`
+	E2EESSHPublicPort  int            `json:"e2ee_ssh_public_port,omitempty"`
 	WebServices        []WebService   `json:"web_services"`
 	TCPServices        []TCPService   `json:"tcp_services"`
 	IPAllowlist        []IPAllowEntry `json:"ip_allowlist"`
@@ -124,18 +128,22 @@ type Config struct {
 
 // ClientConfig is the tenant-scoped config synced to MODE=client containers.
 type ClientConfig struct {
-	Version         int64        `json:"version"`
-	TenantID        string       `json:"tenant_id"`
-	FRPServerAddr   string       `json:"frp_server_addr"`
-	FRPServerPort   int          `json:"frp_server_port"`
-	FRPAuthToken    string       `json:"frp_auth_token"`
-	BaseDomain      string       `json:"base_domain"`
-	SubdomainPrefix string       `json:"subdomain_prefix"`
-	QuotaExceeded   bool         `json:"quota_exceeded"`
-	QuotaGiB        float64      `json:"quota_gib"`
-	UsedBytes       int64        `json:"used_bytes"`
-	WebServices     []WebService `json:"web_services"`
-	TCPServices     []TCPService `json:"tcp_services"`
+	Version           int64        `json:"version"`
+	TenantID          string       `json:"tenant_id"`
+	FRPServerAddr     string       `json:"frp_server_addr"`
+	FRPServerPort     int          `json:"frp_server_port"`
+	FRPAuthToken      string       `json:"frp_auth_token"`
+	BaseDomain        string       `json:"base_domain"`
+	SubdomainPrefix   string       `json:"subdomain_prefix"`
+	E2EE              bool         `json:"e2ee,omitempty"`
+	E2EEHTTPSPort     int          `json:"e2ee_https_port,omitempty"`
+	E2EESSHLocalPort  int          `json:"e2ee_ssh_local_port,omitempty"`
+	E2EESSHPublicPort int          `json:"e2ee_ssh_public_port,omitempty"`
+	QuotaExceeded     bool         `json:"quota_exceeded"`
+	QuotaGiB          float64      `json:"quota_gib"`
+	UsedBytes         int64        `json:"used_bytes"`
+	WebServices       []WebService `json:"web_services"`
+	TCPServices       []TCPService `json:"tcp_services"`
 }
 
 // SeedFile allows initial population from /data/seed.json on first boot.
@@ -489,6 +497,141 @@ func envInt(key string, def int) int {
 		return n
 	}
 	return def
+}
+
+// AllocateE2EEPorts picks unused loopback HTTPS/SSH ports and a public blind SSH port
+// within the firewall range (20200-20299) without colliding with any existing tenant ports.
+func AllocateE2EEPorts(c Config) (httpsPort, sshLocalPort, sshPublicPort int, err error) {
+	usedLoopback := make(map[int]bool)
+	usedPublic := make(map[int]bool)
+	for _, t := range c.Tenants {
+		if t.E2EEHTTPSPort > 0 {
+			usedLoopback[t.E2EEHTTPSPort] = true
+		}
+		if t.E2EESSHLocalPort > 0 {
+			usedLoopback[t.E2EESSHLocalPort] = true
+		}
+		if t.E2EESSHPublicPort > 0 {
+			usedPublic[t.E2EESSHPublicPort] = true
+		}
+		for _, svc := range t.TCPServices {
+			if svc.VPSLocalPort > 0 {
+				usedLoopback[svc.VPSLocalPort] = true
+			}
+			if svc.PublicPort > 0 {
+				usedPublic[svc.PublicPort] = true
+			}
+		}
+	}
+	for p := 19001; p <= 19099; p++ {
+		if !usedLoopback[p] {
+			httpsPort = p
+			usedLoopback[p] = true
+			break
+		}
+	}
+	for p := 19101; p <= 19199; p++ {
+		if !usedLoopback[p] {
+			sshLocalPort = p
+			usedLoopback[p] = true
+			break
+		}
+	}
+	for p := 20200; p <= 20299; p++ {
+		if !usedPublic[p] {
+			sshPublicPort = p
+			usedPublic[p] = true
+			break
+		}
+	}
+	if httpsPort == 0 || sshLocalPort == 0 || sshPublicPort == 0 {
+		return 0, 0, 0, errors.New("没有可用的 E2EE 端口配额")
+	}
+	return httpsPort, sshLocalPort, sshPublicPort, nil
+}
+
+// LoadOrInitLocalE2EE initializes or loads an isolated local Store on an E2EE tenant's NAS
+// (/data/e2ee_config.json). Credentials and service lists NEVER leave the NAS.
+func LoadOrInitLocalE2EE(dataDir, baseDomain, subdomainPrefix, frpPublicAddr string, sshPublicPort int) (*Store, string, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("mkdir data dir: %w", err)
+	}
+	cfgPath := filepath.Join(dataDir, "e2ee_config.json")
+	s := &Store{
+		path:    cfgPath,
+		dataDir: dataDir,
+	}
+	adminSub := strings.ToLower(strings.TrimSpace(subdomainPrefix) + "admin")
+	if raw, err := os.ReadFile(cfgPath); err == nil {
+		var c Config
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, "", fmt.Errorf("parse e2ee_config.json: %w", err)
+		}
+		c.BaseDomain = strings.ToLower(strings.TrimSpace(baseDomain))
+		c.AdminSubdomain = adminSub
+		c.FRPPublicAddr = strings.TrimSpace(frpPublicAddr)
+		if sshPublicPort > 0 {
+			c.SSHTunnelPort = sshPublicPort
+		}
+		applyDefaults(&c)
+		if len(c.Tenants) > 0 {
+			c.Tenants[0].SubdomainPrefix = strings.ToLower(strings.TrimSpace(subdomainPrefix))
+			c.Tenants[0].Enabled = true
+			c.Tenants[0].Role = RoleAdmin
+		}
+		s.cfg = c
+		_ = s.saveLocked()
+		return s, "", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("read e2ee_config.json: %w", err)
+	}
+
+	user := envStr("LOCAL_ADMIN_USER", "admin")
+	pass := envStr("LOCAL_ADMIN_PASS", "")
+	generatedPass := ""
+	if pass == "" {
+		pass = RandomHex(10)
+		generatedPass = pass
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, "", fmt.Errorf("hash local admin pass: %w", err)
+	}
+	c := Config{
+		Version:          1,
+		BaseDomain:       strings.ToLower(strings.TrimSpace(baseDomain)),
+		AdminSubdomain:   adminSub,
+		FRPPublicAddr:    strings.TrimSpace(frpPublicAddr),
+		FRPBindPort:      7000,
+		FRPVhostHTTPPort: 18080,
+		SSHTunnelPort:    sshPublicPort,
+		FRPAuthToken:     RandomHex(24),
+		CookieSecret:     RandomHex(32),
+		Tenants: []Tenant{
+			{
+				ID:              OwnerTenantID,
+				Role:            RoleAdmin,
+				Username:        user,
+				PasswordHash:    string(hash),
+				SessionGen:      1,
+				SubdomainPrefix: strings.ToLower(strings.TrimSpace(subdomainPrefix)),
+				TunnelToken:     RandomHex(24),
+				SSHTunnelUser:   "tunnel",
+				QuotaGiB:        0,
+				QuotaMonth:      CurrentMonth(),
+				Enabled:         true,
+				WebServices:     []WebService{},
+				TCPServices:     []TCPService{},
+				IPAllowlist:     []IPAllowEntry{},
+			},
+		},
+	}
+	applyDefaults(&c)
+	s.cfg = c
+	if err := s.saveLocked(); err != nil {
+		return nil, "", err
+	}
+	return s, generatedPass, nil
 }
 
 // DataDir returns the store data directory.

@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"nasgate/internal/auth"
+	"nasgate/internal/blindtcp"
 	"nasgate/internal/caddy"
 	"nasgate/internal/config"
 	"nasgate/internal/quota"
@@ -38,26 +39,34 @@ type clientHeartbeat struct {
 // App serves the multi-tenant NasGate admin portal, unified auth, frps HTTP plugin,
 // metering reverse proxy, and client sync API.
 type App struct {
-	store    *config.Store
-	tracker  *quota.Tracker
-	caddyMgr *caddy.Manager
-	tcpGuard *tcpguard.Manager
-	limiter  *auth.RateLimiter
+	store     *config.Store
+	tracker   *quota.Tracker
+	caddyMgr  *caddy.Manager
+	tcpGuard  *tcpguard.Manager
+	blindTCP  *blindtcp.Manager
+	localE2EE bool
+	limiter   *auth.RateLimiter
 
 	mu         sync.RWMutex
 	heartbeats map[string]clientHeartbeat
 }
 
 // New constructs the HTTP server application.
-func New(store *config.Store, tracker *quota.Tracker, caddyMgr *caddy.Manager, tcpGuard *tcpguard.Manager) *App {
+func New(store *config.Store, tracker *quota.Tracker, caddyMgr *caddy.Manager, tcpGuard *tcpguard.Manager, blindTCP *blindtcp.Manager) *App {
 	return &App{
 		store:      store,
 		tracker:    tracker,
 		caddyMgr:   caddyMgr,
 		tcpGuard:   tcpGuard,
+		blindTCP:   blindTCP,
 		limiter:    auth.NewRateLimiter(10, 5*time.Minute, 15*time.Minute),
 		heartbeats: make(map[string]clientHeartbeat),
 	}
+}
+
+// SetLocalE2EEMode marks this portal instance as running inside an E2EE tenant's NAS.
+func (a *App) SetLocalE2EEMode(enabled bool) {
+	a.localE2EE = enabled
 }
 
 // Handler returns the control-plane http.Handler (bound to 127.0.0.1:18090).
@@ -225,6 +234,15 @@ func (a *App) handleFRPPlugin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if op == "NewProxy" {
+		if ten.E2EE {
+			if payload.Content.ProxyType != "tcp" ||
+				(payload.Content.RemotePort != ten.E2EEHTTPSPort && payload.Content.RemotePort != ten.E2EESSHLocalPort) {
+				writeJSON(w, http.StatusOK, map[string]any{"reject": true, "reject_reason": fmt.Sprintf("E2EE tenant %q may only register its assigned blind HTTPS/SSH ports", ten.ID)})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"reject": false, "unchange": true})
+			return
+		}
 		switch payload.Content.ProxyType {
 		case "http":
 			if len(payload.Content.CustomDom) == 0 {
@@ -384,18 +402,22 @@ func (a *App) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, config.ClientConfig{
-		Version:         c.Version,
-		TenantID:        t.ID,
-		FRPServerAddr:   c.FRPPublicAddr,
-		FRPServerPort:   c.FRPBindPort,
-		FRPAuthToken:    c.FRPAuthToken,
-		BaseDomain:      c.BaseDomain,
-		SubdomainPrefix: t.SubdomainPrefix,
-		QuotaExceeded:   exceeded,
-		QuotaGiB:        t.QuotaGiB,
-		UsedBytes:       used,
-		WebServices:     t.WebServices,
-		TCPServices:     t.TCPServices,
+		Version:           c.Version,
+		TenantID:          t.ID,
+		FRPServerAddr:     c.FRPPublicAddr,
+		FRPServerPort:     c.FRPBindPort,
+		FRPAuthToken:      c.FRPAuthToken,
+		BaseDomain:        c.BaseDomain,
+		SubdomainPrefix:   t.SubdomainPrefix,
+		E2EE:              t.E2EE,
+		E2EEHTTPSPort:     t.E2EEHTTPSPort,
+		E2EESSHLocalPort:  t.E2EESSHLocalPort,
+		E2EESSHPublicPort: t.E2EESSHPublicPort,
+		QuotaExceeded:     exceeded,
+		QuotaGiB:          t.QuotaGiB,
+		UsedBytes:         used,
+		WebServices:       t.WebServices,
+		TCPServices:       t.TCPServices,
 	})
 }
 
@@ -425,6 +447,7 @@ func (a *App) handleGetState(w http.ResponseWriter, r *http.Request, ten config.
 		"ssh_tunnel_port":  c.SSHTunnelPort,
 		"tenant_id":        ten.ID,
 		"role":             ten.Role,
+		"local_e2ee":       a.localE2EE,
 		"subdomain_prefix": ten.SubdomainPrefix,
 		"tunnel_token":     ten.TunnelToken,
 		"ssh_tunnel_user":  ten.SSHTunnelUser,
@@ -976,20 +999,23 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 				exceeded = a.tracker.IsExceeded(t.ID)
 			}
 			items = append(items, map[string]any{
-				"id":               t.ID,
-				"role":             t.Role,
-				"username":         t.Username,
-				"subdomain_prefix": t.SubdomainPrefix,
-				"ssh_tunnel_user":  t.SSHTunnelUser,
-				"tunnel_token":     t.TunnelToken,
-				"quota_gib":        t.QuotaGiB,
-				"used_bytes":       used,
-				"quota_month":      t.QuotaMonth,
-				"quota_exceeded":   exceeded,
-				"enabled":          t.Enabled,
-				"web_count":        len(t.WebServices),
-				"tcp_count":        len(t.TCPServices),
-				"online":           online,
+				"id":                   t.ID,
+				"role":                 t.Role,
+				"username":             t.Username,
+				"subdomain_prefix":     t.SubdomainPrefix,
+				"ssh_tunnel_user":      t.SSHTunnelUser,
+				"tunnel_token":         t.TunnelToken,
+				"e2ee":                 t.E2EE,
+				"e2ee_ssh_public_port": t.E2EESSHPublicPort,
+				"e2ee_admin_url":       fmt.Sprintf("https://%sadmin.%s", t.SubdomainPrefix, c.BaseDomain),
+				"quota_gib":            t.QuotaGiB,
+				"used_bytes":           used,
+				"quota_month":          t.QuotaMonth,
+				"quota_exceeded":       exceeded,
+				"enabled":              t.Enabled,
+				"web_count":            len(t.WebServices),
+				"tcp_count":            len(t.TCPServices),
+				"online":               online,
 			})
 		}
 		a.mu.RUnlock()
@@ -1001,6 +1027,7 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 			Password        string  `json:"password"`
 			SubdomainPrefix string  `json:"subdomain_prefix"`
 			QuotaGiB        float64 `json:"quota_gib"`
+			E2EE            bool    `json:"e2ee"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
@@ -1053,6 +1080,7 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 			QuotaGiB:           req.QuotaGiB,
 			QuotaMonth:         config.CurrentMonth(),
 			Enabled:            true,
+			E2EE:               req.E2EE,
 			WebServices:        []config.WebService{},
 			TCPServices:        []config.TCPService{},
 			IPAllowlist:        []config.IPAllowEntry{},
@@ -1067,6 +1095,15 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 			if t, _ := c.FindTenantBySSHUser(newTenant.SSHTunnelUser); t != nil {
 				return fmt.Errorf("SSH 用户名 %q 已被占用", newTenant.SSHTunnelUser)
 			}
+			if newTenant.E2EE {
+				hp, sp, pp, err := config.AllocateE2EEPorts(*c)
+				if err != nil {
+					return err
+				}
+				newTenant.E2EEHTTPSPort = hp
+				newTenant.E2EESSHLocalPort = sp
+				newTenant.E2EESSHPublicPort = pp
+			}
 			c.Tenants = append(c.Tenants, newTenant)
 			return nil
 		})
@@ -1074,15 +1111,21 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if a.blindTCP != nil {
+			a.blindTCP.Reconcile()
+		}
 		serverURL := fmt.Sprintf("https://%s.%s", updated.AdminSubdomain, updated.BaseDomain)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":           true,
-			"id":           newTenant.ID,
-			"username":     newTenant.Username,
-			"server_url":   serverURL,
-			"tunnel_token": newTenant.TunnelToken,
-			"quota_gib":    newTenant.QuotaGiB,
-			"prefix":       newTenant.SubdomainPrefix,
+			"ok":                   true,
+			"id":                   newTenant.ID,
+			"username":             newTenant.Username,
+			"server_url":           serverURL,
+			"tunnel_token":         newTenant.TunnelToken,
+			"quota_gib":            newTenant.QuotaGiB,
+			"prefix":               newTenant.SubdomainPrefix,
+			"e2ee":                 newTenant.E2EE,
+			"e2ee_ssh_public_port": newTenant.E2EESSHPublicPort,
+			"e2ee_admin_url":       fmt.Sprintf("https://%sadmin.%s", newTenant.SubdomainPrefix, updated.BaseDomain),
 		})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -1105,6 +1148,7 @@ func (a *App) handleAdminTenantByID(w http.ResponseWriter, r *http.Request, _ co
 		var req struct {
 			Enabled    *bool    `json:"enabled"`
 			QuotaGiB   *float64 `json:"quota_gib"`
+			E2EE       *bool    `json:"e2ee"`
 			NewPass    string   `json:"new_password"`
 			RegenToken bool     `json:"regen_token"`
 		}
@@ -1126,6 +1170,21 @@ func (a *App) handleAdminTenantByID(w http.ResponseWriter, r *http.Request, _ co
 			}
 			if req.QuotaGiB != nil && *req.QuotaGiB >= 0 {
 				t.QuotaGiB = *req.QuotaGiB
+			}
+			if req.E2EE != nil {
+				if t.ID == config.OwnerTenantID && *req.E2EE {
+					return fmt.Errorf("主管理员账号不支持切换为 E2EE 模式")
+				}
+				if *req.E2EE && t.E2EEHTTPSPort == 0 {
+					hp, sp, pp, err := config.AllocateE2EEPorts(*c)
+					if err != nil {
+						return err
+					}
+					t.E2EEHTTPSPort = hp
+					t.E2EESSHLocalPort = sp
+					t.E2EESSHPublicPort = pp
+				}
+				t.E2EE = *req.E2EE
 			}
 			if strings.TrimSpace(req.NewPass) != "" {
 				if len(req.NewPass) < 8 {
@@ -1151,6 +1210,9 @@ func (a *App) handleAdminTenantByID(w http.ResponseWriter, r *http.Request, _ co
 		a.reloadCaddyAsync()
 		if a.tcpGuard != nil {
 			a.tcpGuard.Reconcile()
+		}
+		if a.blindTCP != nil {
+			a.blindTCP.Reconcile()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tunnel_token": newToken})
 	case http.MethodDelete:
@@ -1184,6 +1246,9 @@ func (a *App) handleAdminTenantByID(w http.ResponseWriter, r *http.Request, _ co
 		a.reloadCaddyAsync()
 		if a.tcpGuard != nil {
 			a.tcpGuard.Reconcile()
+		}
+		if a.blindTCP != nil {
+			a.blindTCP.Reconcile()
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	default:
