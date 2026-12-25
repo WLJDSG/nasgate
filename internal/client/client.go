@@ -102,7 +102,7 @@ func (r *Runner) syncOnce() {
 		log.Printf("[client] decode config error: %v", err)
 		return
 	}
-	if cfg.Version == r.lastVersion && cfg.QuotaExceeded == r.lastQuotaExceeded && r.lastVersion > 0 {
+	if cfg.Version == r.lastVersion && cfg.QuotaExceeded == r.lastQuotaExceeded && r.lastVersion > 0 && (cfg.QuotaExceeded || r.frpc.IsRunning()) {
 		return
 	}
 	log.Printf("[client] applying config version=%d tenant=%s e2ee=%v quota_exceeded=%v (web=%d, tcp=%d)",

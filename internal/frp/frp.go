@@ -30,6 +30,7 @@ func RenderFRPS(c config.Config, pluginPort int) string {
 	b.WriteString(fmt.Sprintf("vhostHTTPPort = %d\n", c.FRPVhostHTTPPort))
 	b.WriteString("auth.method = \"token\"\n")
 	b.WriteString(fmt.Sprintf("auth.token = %q\n", c.FRPAuthToken))
+	b.WriteString("transport.tls.force = true\n")
 	b.WriteString("allowPorts = [\n  { start = 10000, end = 29999 }\n]\n")
 	b.WriteString("log.level = \"info\"\n\n")
 	if pluginPort > 0 {
@@ -84,8 +85,16 @@ type ClientProxyTarget struct {
 
 // ClientManager supervises frpc on the NAS client side.
 type ClientManager struct {
-	mu  sync.Mutex
-	cmd *exec.Cmd
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	running bool
+}
+
+// IsRunning reports whether the supervised frpc process is currently alive.
+func (m *ClientManager) IsRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running
 }
 
 // RenderFRPC builds frpc.toml from the tenant-scoped ClientConfig.
@@ -102,7 +111,7 @@ func RenderFRPC(serverAddr string, serverPort int, tenantToken string, cfg confi
 	}
 	b.WriteString("auth.method = \"token\"\n")
 	b.WriteString(fmt.Sprintf("auth.token = %q\n", authToken))
-	b.WriteString("transport.tls.force = true\n")
+	b.WriteString("transport.tls.enable = true\n")
 	if cfg.TenantID != "" {
 		b.WriteString(fmt.Sprintf("metadatas.tenant_token = %q\n", tenantToken))
 	}
@@ -180,10 +189,18 @@ func (m *ClientManager) Apply(serverAddr string, serverPort int, tenantToken str
 	}
 	m.mu.Lock()
 	m.cmd = cmd
+	m.running = true
 	m.mu.Unlock()
 	log.Printf("[frpc] started (pid=%d, server=%s:%d, tenant=%s, version=%d)", cmd.Process.Pid, serverAddr, serverPort, cfg.TenantID, cfg.Version)
 	go func() {
-		if err := cmd.Wait(); err != nil {
+		err := cmd.Wait()
+		m.mu.Lock()
+		if m.cmd == cmd {
+			m.running = false
+			m.cmd = nil
+		}
+		m.mu.Unlock()
+		if err != nil {
 			log.Printf("[frpc] exited: %v", err)
 		}
 	}()
@@ -194,6 +211,7 @@ func (m *ClientManager) Apply(serverAddr string, serverPort int, tenantToken str
 func (m *ClientManager) Stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.running = false
 	if m.cmd != nil && m.cmd.Process != nil {
 		_ = m.cmd.Process.Kill()
 		_, _ = m.cmd.Process.Wait()
