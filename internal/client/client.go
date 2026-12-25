@@ -219,8 +219,8 @@ func (r *Runner) ensureLocalE2EE(cfg config.ClientConfig) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
-		log.Printf("[e2ee] private NAS portal running at https://%s.%s (ZERO visibility on relay VPS)",
-			localStore.Snapshot().AdminSubdomain, cfg.BaseDomain)
+		log.Printf("[e2ee] private NAS portal running at https://%s (ZERO visibility on relay VPS)",
+			config.AdminHost(localStore.Snapshot().AdminSubdomain, cfg.BaseDomain))
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Printf("[e2ee] local portal error: %v", err)
 		}

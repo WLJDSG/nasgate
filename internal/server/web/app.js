@@ -285,7 +285,7 @@ function renderClient() {
       - ./data:/data
     environment:
       - MODE=client
-      - SERVER_URL=https://${state.admin_subdomain}.${state.base_domain}
+      - SERVER_URL=https://${state.admin_subdomain ? state.admin_subdomain + "." : ""}${state.base_domain}
       - TUNNEL_TOKEN=${state.tunnel_token}`;
   document.getElementById("clientComposeBox").textContent = compose;
 }
@@ -359,7 +359,7 @@ async function resetTenantQuota(id) {
 function showTenantCompose(id) {
   const t = tenantsCache.find(x => x.id === id);
   if (!t) return;
-  const serverURL = `https://${state.admin_subdomain}.${state.base_domain}`;
+  const serverURL = `https://${state.admin_subdomain ? state.admin_subdomain + "." : ""}${state.base_domain}`;
   let text = "";
   if (t.e2ee) {
     text = `【E2EE 端到端加密 / 零信任盲转发模式】

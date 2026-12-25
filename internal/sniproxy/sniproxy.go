@@ -118,7 +118,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 
 	// Route 2: Admin portal with real client IP preservation (skip ACME tls-alpn-01)
-	adminFQDN := strings.ToLower(cfg.AdminSubdomain + "." + cfg.BaseDomain)
+	adminFQDN := config.AdminHost(cfg.AdminSubdomain, cfg.BaseDomain)
 	if cfg.BaseDomain != "" && sni == adminFQDN && !containsStr(alpns, "acme-tls/1") && s.adminHandler != nil {
 		if cert := s.loadAdminCert(adminFQDN); cert != nil {
 			s.serveAdminTLS(conn, replay, cert)

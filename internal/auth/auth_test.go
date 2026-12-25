@@ -86,4 +86,16 @@ func TestForwardAuthCrossTenantIsolationAndQuota(t *testing.T) {
 	if w3.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for quota-exceeded tenant, got %d", w3.Code)
 	}
+
+	// Root domain portal (empty adminSub) redirects to https://example.com/login
+	hRoot := ForwardAuthHandler(lookup, "", "example.com")
+	req4 := httptest.NewRequest(http.MethodGet, "/_nasgate/auth?tenant=owner", nil)
+	req4.Header.Set("X-Forwarded-Proto", "https")
+	req4.Header.Set("X-Forwarded-Host", "jellyseerr.example.com")
+	req4.Header.Set("X-Forwarded-Uri", "/")
+	w4 := httptest.NewRecorder()
+	hRoot(w4, req4)
+	if w4.Code != http.StatusFound || !strings.HasPrefix(w4.Header().Get("Location"), "https://example.com/login?rd=") {
+		t.Fatalf("expected root-domain redirect 302, got %d loc=%q", w4.Code, w4.Header().Get("Location"))
+	}
 }

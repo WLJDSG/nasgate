@@ -100,3 +100,26 @@ func TestMultiTenantUniqueness(t *testing.T) {
 		t.Fatalf("expected duplicate VPSLocalPort across tenants to be rejected")
 	}
 }
+
+func TestRootAdminHost(t *testing.T) {
+	if got := AdminHost("", "hhdks.top"); got != "hhdks.top" {
+		t.Fatalf("expected hhdks.top, got %q", got)
+	}
+	if got := AdminHost("@", "hhdks.top"); got != "hhdks.top" {
+		t.Fatalf("expected hhdks.top for @, got %q", got)
+	}
+	if got := AdminHost("admin", "hhdks.top"); got != "admin.hhdks.top" {
+		t.Fatalf("expected admin.hhdks.top, got %q", got)
+	}
+	dir := t.TempDir()
+	t.Setenv("BASE_DOMAIN", "hhdks.top")
+	t.Setenv("ADMIN_SUBDOMAIN", "")
+	t.Setenv("ADMIN_PASS", "StrongPass123!")
+	s, err := LoadOrInit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().AdminSubdomain; got != "" {
+		t.Fatalf("expected empty AdminSubdomain to be preserved, got %q", got)
+	}
+}

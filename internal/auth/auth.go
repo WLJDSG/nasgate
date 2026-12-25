@@ -166,7 +166,11 @@ func ForwardAuthHandler(lookup TenantAuthLookup, adminSub, baseDomain string) ht
 			origURI = "/"
 		}
 		origURL := origProto + "://" + origHost + origURI
-		loginURL := "https://" + adminSub + "." + baseDomain + "/login?rd=" + url.QueryEscape(origURL)
+		adminHost := strings.ToLower(strings.TrimSpace(baseDomain))
+		if sub := strings.ToLower(strings.TrimSpace(adminSub)); sub != "" && sub != "@" && sub != "-" {
+			adminHost = sub + "." + adminHost
+		}
+		loginURL := "https://" + adminHost + "/login?rd=" + url.QueryEscape(origURL)
 		http.Redirect(w, r, loginURL, http.StatusFound)
 	}
 }

@@ -1114,7 +1114,7 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 		if a.blindTCP != nil {
 			a.blindTCP.Reconcile()
 		}
-		serverURL := fmt.Sprintf("https://%s.%s", updated.AdminSubdomain, updated.BaseDomain)
+		serverURL := "https://" + config.AdminHost(updated.AdminSubdomain, updated.BaseDomain)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
 			"id":                   newTenant.ID,

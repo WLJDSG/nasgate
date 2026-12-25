@@ -68,8 +68,8 @@ func (m *Manager) Render(c config.Config) string {
 	b.WriteString("}\n\n")
 
 	// Admin / Portal site
-	if c.BaseDomain != "" && c.AdminSubdomain != "" {
-		b.WriteString(fmt.Sprintf("%s.%s {\n", c.AdminSubdomain, c.BaseDomain))
+	if c.BaseDomain != "" {
+		b.WriteString(fmt.Sprintf("%s {\n", config.AdminHost(c.AdminSubdomain, c.BaseDomain)))
 		b.WriteString(fmt.Sprintf("    reverse_proxy 127.0.0.1:%d {\n", m.adminPort))
 		b.WriteString("        header_up X-Forwarded-Proto {scheme}\n")
 		b.WriteString("        header_up X-Forwarded-Host {host}\n")
@@ -127,8 +127,8 @@ func (m *Manager) renderLocalE2EE(c config.Config) string {
 	b.WriteString("    auto_https disable_redirects\n")
 	b.WriteString("}\n\n")
 
-	if c.BaseDomain != "" && c.AdminSubdomain != "" {
-		b.WriteString(fmt.Sprintf("%s.%s {\n", c.AdminSubdomain, c.BaseDomain))
+	if c.BaseDomain != "" {
+		b.WriteString(fmt.Sprintf("%s {\n", config.AdminHost(c.AdminSubdomain, c.BaseDomain)))
 		b.WriteString("    bind 127.0.0.1\n")
 		b.WriteString("    tls {\n        issuer acme {\n            disable_http_challenge\n        }\n    }\n")
 		b.WriteString(fmt.Sprintf("    reverse_proxy 127.0.0.1:%d {\n", m.adminPort))

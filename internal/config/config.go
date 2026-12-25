@@ -320,10 +320,21 @@ func migrateLegacyIfNeeded(c *Config) bool {
 	return true
 }
 
-func applyDefaults(c *Config) {
-	if c.AdminSubdomain == "" {
-		c.AdminSubdomain = "admin"
+// AdminHost returns the portal hostname for the given admin subdomain and base domain.
+// When adminSub is empty, "@" or "-", the root baseDomain itself is used.
+func AdminHost(adminSub, baseDomain string) string {
+	base := strings.ToLower(strings.TrimSpace(baseDomain))
+	sub := strings.ToLower(strings.TrimSpace(adminSub))
+	if sub == "" || sub == "@" || sub == "-" {
+		return base
 	}
+	if base == "" {
+		return sub
+	}
+	return sub + "." + base
+}
+
+func applyDefaults(c *Config) {
 	if c.FRPBindPort <= 0 {
 		c.FRPBindPort = 7000
 	}
@@ -384,8 +395,12 @@ func applyEnvOverrides(c *Config) {
 	if v := envStr("BASE_DOMAIN", ""); v != "" {
 		c.BaseDomain = strings.ToLower(strings.TrimSpace(v))
 	}
-	if v := envStr("ADMIN_SUBDOMAIN", ""); v != "" {
-		c.AdminSubdomain = strings.ToLower(strings.TrimSpace(v))
+	if v, ok := os.LookupEnv("ADMIN_SUBDOMAIN"); ok {
+		sub := strings.ToLower(strings.TrimSpace(v))
+		if sub == "@" || sub == "-" {
+			sub = ""
+		}
+		c.AdminSubdomain = sub
 	}
 	if v := envStr("FRP_PUBLIC_ADDR", ""); v != "" {
 		c.FRPPublicAddr = strings.TrimSpace(v)
@@ -756,7 +771,7 @@ func ValidateWebService(c Config, t Tenant, ws WebService, excludeID string) err
 	if err := ValidateSubdomain(fullSub); err != nil {
 		return fmt.Errorf("完整子域名 %q 无效", fullSub)
 	}
-	if strings.EqualFold(fullSub, c.AdminSubdomain) {
+	if c.AdminSubdomain != "" && strings.EqualFold(fullSub, c.AdminSubdomain) {
 		return fmt.Errorf("子域名 %q 与管理台保留子域冲突", fullSub)
 	}
 	if strings.TrimSpace(ws.TargetHost) == "" {
