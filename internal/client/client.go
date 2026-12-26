@@ -35,6 +35,7 @@ type Runner struct {
 	frpc              *frp.ClientManager
 	lastVersion       int64
 	lastQuotaExceeded bool
+	lastETag          string
 	mu                sync.Mutex
 	helperServers     []*http.Server
 	helperListener    []net.Listener
@@ -66,7 +67,7 @@ func (r *Runner) Run(stopCh <-chan struct{}) {
 	}
 
 	r.syncOnce()
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -87,12 +88,18 @@ func (r *Runner) syncOnce() {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+r.tunnelToken)
+	if r.lastETag != "" && (r.lastQuotaExceeded || r.frpc.IsRunning()) {
+		req.Header.Set("If-None-Match", r.lastETag)
+	}
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		log.Printf("[client] config sync error: %v", err)
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return
+	}
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("[client] config sync returned HTTP %d", resp.StatusCode)
 		return
@@ -102,13 +109,20 @@ func (r *Runner) syncOnce() {
 		log.Printf("[client] decode config error: %v", err)
 		return
 	}
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
 	if cfg.Version == r.lastVersion && cfg.QuotaExceeded == r.lastQuotaExceeded && r.lastVersion > 0 && (cfg.QuotaExceeded || r.frpc.IsRunning()) {
+		if etag != "" {
+			r.lastETag = etag
+		}
 		return
 	}
 	log.Printf("[client] applying config version=%d tenant=%s e2ee=%v quota_exceeded=%v (web=%d, tcp=%d)",
 		cfg.Version, cfg.TenantID, cfg.E2EE, cfg.QuotaExceeded, len(cfg.WebServices), len(cfg.TCPServices))
 	_ = r.saveCache(cfg)
 	r.applyConfig(cfg)
+	if etag != "" {
+		r.lastETag = etag
+	}
 }
 
 func (r *Runner) applyConfig(cfg config.ClientConfig) {

@@ -100,7 +100,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	if err != nil || len(replay) == 0 {
 		// Fall back cleanly if client sent non-TLS or partial data
 		if len(replay) > 0 {
-			s.proxyRaw(conn, replay, s.caddyTLSAddr, "")
+			s.proxyRaw(conn, replay, s.caddyTLSAddr, "", true)
 		}
 		return
 	}
@@ -113,7 +113,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		if !ten.Enabled || (s.tracker != nil && s.tracker.IsExceeded(ten.ID)) {
 			return
 		}
-		s.proxyRaw(conn, replay, fmt.Sprintf("127.0.0.1:%d", ten.E2EEHTTPSPort), ten.ID)
+		s.proxyRaw(conn, replay, fmt.Sprintf("127.0.0.1:%d", ten.E2EEHTTPSPort), ten.ID, false)
 		return
 	}
 
@@ -127,7 +127,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 
 	// Route 3: Default -> local Caddy (OneBoard, owner services, non-E2EE tenants, ACME tls-alpn-01)
-	s.proxyRaw(conn, replay, s.caddyTLSAddr, "")
+	s.proxyRaw(conn, replay, s.caddyTLSAddr, "", true)
 }
 
 func matchE2EETenant(cfg config.Config, sni string) *config.Tenant {
@@ -155,13 +155,30 @@ func matchE2EETenant(cfg config.Config, sni string) *config.Tenant {
 	return matched
 }
 
-func (s *Server) proxyRaw(client net.Conn, replay []byte, targetAddr, meterTenantID string) {
+func formatProxyProtocolV1(src, dst net.Addr) []byte {
+	srcTCP, ok1 := src.(*net.TCPAddr)
+	dstTCP, ok2 := dst.(*net.TCPAddr)
+	if !ok1 || !ok2 || srcTCP.IP == nil || dstTCP.IP == nil {
+		return []byte("PROXY UNKNOWN\r\n")
+	}
+	if s4, d4 := srcTCP.IP.To4(), dstTCP.IP.To4(); s4 != nil && d4 != nil {
+		return []byte(fmt.Sprintf("PROXY TCP4 %s %s %d %d\r\n", s4.String(), d4.String(), srcTCP.Port, dstTCP.Port))
+	}
+	return []byte(fmt.Sprintf("PROXY TCP6 %s %s %d %d\r\n", srcTCP.IP.String(), dstTCP.IP.String(), srcTCP.Port, dstTCP.Port))
+}
+
+func (s *Server) proxyRaw(client net.Conn, replay []byte, targetAddr, meterTenantID string, sendProxyProto bool) {
 	backend, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
 	if err != nil {
 		return
 	}
 	defer backend.Close()
 
+	if sendProxyProto {
+		if _, err := backend.Write(formatProxyProtocolV1(client.RemoteAddr(), client.LocalAddr())); err != nil {
+			return
+		}
+	}
 	if len(replay) > 0 {
 		if _, err := backend.Write(replay); err != nil {
 			return

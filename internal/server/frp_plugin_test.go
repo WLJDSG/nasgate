@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -121,4 +123,117 @@ func TestFRPPluginTenantIsolation(t *testing.T) {
 	}}) {
 		t.Fatalf("expected e2eeuser hijacking owner TCP port to be rejected")
 	}
+}
+
+func TestClientConfigETag304(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BASE_DOMAIN", "example.com")
+	t.Setenv("ADMIN_PASS", "StrongPass123!")
+
+	store, err := config.LoadOrInit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(func(c *config.Config) error {
+		c.Tenants[0].TunnelToken = "owner-tok"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := New(store, quota.New(store), nil, nil, nil)
+	h := app.Handler()
+
+	// 1. Initial GET returns 200 and ETag
+	req1 := httptest.NewRequest(http.MethodGet, "/api/client/config", nil)
+	req1.Header.Set("Authorization", "Bearer owner-tok")
+	w1 := httptest.NewRecorder()
+	h.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w1.Code)
+	}
+	etag := w1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("expected non-empty ETag")
+	}
+
+	// 2. Conditional GET with matching ETag returns 304
+	req2 := httptest.NewRequest(http.MethodGet, "/api/client/config", nil)
+	req2.Header.Set("Authorization", "Bearer owner-tok")
+	req2.Header.Set("If-None-Match", etag)
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", w2.Code)
+	}
+
+	// 3. Config update bumps version -> returns 200 with new ETag
+	_, err = store.Update(func(c *config.Config) error {
+		c.Tenants[0].WebServices = append(c.Tenants[0].WebServices, config.WebService{
+			ID: "svc1", Subdomain: "svc1", TargetHost: "127.0.0.1", TargetPort: 8080, Enabled: true,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3 := httptest.NewRequest(http.MethodGet, "/api/client/config", nil)
+	req3.Header.Set("Authorization", "Bearer owner-tok")
+	req3.Header.Set("If-None-Match", etag)
+	w3 := httptest.NewRecorder()
+	h.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("expected 200 after version bump, got %d", w3.Code)
+	}
+	if w3.Header().Get("ETag") == etag {
+		t.Fatalf("expected new ETag after version bump")
+	}
+}
+
+type hijackableRecorder struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (hr *hijackableRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return hr.conn, bufio.NewReadWriter(bufio.NewReader(hr.conn), bufio.NewWriter(hr.conn)), nil
+}
+
+func TestMeteringWriterHijack(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BASE_DOMAIN", "example.com")
+	t.Setenv("ADMIN_PASS", "StrongPass123!")
+
+	store, err := config.LoadOrInit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := quota.New(store)
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	go func() {
+		buf := make([]byte, 1024)
+		_, _ = c2.Read(buf)
+	}()
+
+	mw := &meteringWriter{
+		ResponseWriter: &hijackableRecorder{ResponseRecorder: httptest.NewRecorder(), conn: c1},
+		tracker:        tr,
+		tenantID:       config.OwnerTenantID,
+	}
+	conn, rw, err := mw.Hijack()
+	if err != nil {
+		t.Fatalf("Hijack failed: %v", err)
+	}
+	payload := []byte("websocket-frame-bytes")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if got := tr.UsedBytes(config.OwnerTenantID); got != int64(len(payload)) {
+		t.Fatalf("expected %d metered bytes, got %d", len(payload), got)
+	}
+	_ = rw
 }

@@ -136,3 +136,61 @@ func TestE2EEBlindPassthroughAndQuota(t *testing.T) {
 	}
 	_ = io.EOF
 }
+
+func TestDefaultRouteSendsProxyProtocolV1(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BASE_DOMAIN", "example.com")
+	t.Setenv("ADMIN_PASS", "StrongPass123!")
+
+	store, err := config.LoadOrInit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer defLn.Close()
+
+	gotCh := make(chan []byte, 1)
+	go func() {
+		c, err := defLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 4096)
+		n, _ := c.Read(buf)
+		out := make([]byte, n)
+		copy(out, buf[:n])
+		gotCh <- out
+	}()
+
+	srv := New(store, quota.New(store), "127.0.0.1:0", defLn.Addr().String(), nil)
+	addr, err := srv.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	tc := tls.Client(conn, &tls.Config{ServerName: "jellyfin.example.com", InsecureSkipVerify: true})
+	_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = tc.Handshake()
+
+	select {
+	case data := <-gotCh:
+		s := string(data)
+		const prefix = "PROXY TCP4 127.0.0.1 127.0.0.1 "
+		if len(s) < len(prefix)+10 || s[:len(prefix)] != prefix {
+			t.Fatalf("expected PROXY v1 TCP4 header, got %q", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for default route backend data")
+	}
+}

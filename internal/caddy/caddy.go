@@ -60,6 +60,14 @@ func (m *Manager) Render(c config.Config) string {
 	b.WriteString("{\n")
 	b.WriteString("    admin 127.0.0.1:2019\n")
 	b.WriteString(fmt.Sprintf("    https_port %d\n", m.httpsPort))
+	b.WriteString(fmt.Sprintf("    servers :%d {\n", m.httpsPort))
+	b.WriteString("        listener_wrappers {\n")
+	b.WriteString("            proxy_protocol {\n")
+	b.WriteString("                allow 127.0.0.1/32\n")
+	b.WriteString("            }\n")
+	b.WriteString("            tls\n")
+	b.WriteString("        }\n")
+	b.WriteString("    }\n")
 	b.WriteString("}\n\n")
 
 	// Catch-all HTTP->HTTPS redirect so plain http:// visits to E2EE subdomains redirect cleanly

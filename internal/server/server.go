@@ -166,9 +166,31 @@ func (mw *meteringWriter) Flush() {
 	}
 }
 
+type meteringConn struct {
+	net.Conn
+	tracker  *quota.Tracker
+	tenantID string
+}
+
+func (mc *meteringConn) Write(p []byte) (int, error) {
+	n, err := mc.Conn.Write(p)
+	if n > 0 && mc.tracker != nil {
+		mc.tracker.Add(mc.tenantID, int64(n))
+		if mc.tracker.IsExceeded(mc.tenantID) {
+			return n, fmt.Errorf("monthly traffic quota exceeded")
+		}
+	}
+	return n, err
+}
+
 func (mw *meteringWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if h, ok := mw.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
+		conn, rw, err := h.Hijack()
+		if err != nil {
+			return nil, nil, err
+		}
+		mc := &meteringConn{Conn: conn, tracker: mw.tracker, tenantID: mw.tenantID}
+		return mc, bufio.NewReadWriter(rw.Reader, bufio.NewWriter(mc)), nil
 	}
 	return nil, nil, fmt.Errorf("hijacker not supported")
 }
@@ -401,6 +423,13 @@ func (a *App) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 		exceeded = a.tracker.IsExceeded(t.ID)
 	}
 
+	etag := fmt.Sprintf("\"v%d-%s-%v\"", c.Version, t.ID, exceeded)
+	w.Header().Set("ETag", etag)
+	if strings.TrimSpace(r.Header.Get("If-None-Match")) == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	writeJSON(w, http.StatusOK, config.ClientConfig{
 		Version:           c.Version,
 		TenantID:          t.ID,
@@ -426,7 +455,7 @@ func (a *App) handleGetState(w http.ResponseWriter, r *http.Request, ten config.
 	a.mu.RLock()
 	hb := a.heartbeats[ten.ID]
 	a.mu.RUnlock()
-	online := !hb.lastSeen.IsZero() && time.Since(hb.lastSeen) < 25*time.Second
+	online := !hb.lastSeen.IsZero() && time.Since(hb.lastSeen) < 45*time.Second
 	seenStr := ""
 	if !hb.lastSeen.IsZero() {
 		seenStr = hb.lastSeen.Format(time.RFC3339)
@@ -991,7 +1020,7 @@ func (a *App) handleAdminTenants(w http.ResponseWriter, r *http.Request, _ confi
 		items := make([]map[string]any, 0, len(c.Tenants))
 		for _, t := range c.Tenants {
 			hb := a.heartbeats[t.ID]
-			online := !hb.lastSeen.IsZero() && time.Since(hb.lastSeen) < 25*time.Second
+			online := !hb.lastSeen.IsZero() && time.Since(hb.lastSeen) < 45*time.Second
 			used := t.UsedBytes
 			exceeded := false
 			if a.tracker != nil {
